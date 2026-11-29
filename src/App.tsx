@@ -24,7 +24,10 @@ import {
   cleanAndGradeClipsStep2,
   inspectAndSliceSegmentsStep1,
 } from './engine/visualClipper';
-import { translateClipAndBuildSeoStep3 } from './engine/intelligenceEngine';
+import {
+  extractSourceTranscriptStep2,
+  translateClipAndBuildSeoStep3,
+} from './engine/intelligenceEngine';
 import {
   getRunQuotaStats,
   probeInitialConnectionStatus,
@@ -92,6 +95,8 @@ const INITIAL_CONTROLS: StudioControlsState = {
   language: 'en',
   voiceGender: 'male',
   aiEngine: 'auto',
+  enableTranslate: true,
+  enableVoiceover: true,
   customAngle: '',
 };
 
@@ -209,7 +214,7 @@ export function App() {
               prev.status === 'idle'
                 ? {
                     ...prev,
-                    statusDetail: `Video ready + YouTube context "${ctx.title}". Click Run Pipeline.`,
+                    statusDetail: `Video ready + YouTube context "${ctx.title}". Click Generate.`,
                   }
                 : prev
             );
@@ -256,7 +261,7 @@ export function App() {
           : '';
         setProgress({
           ...INITIAL_PROGRESS,
-          statusDetail: `Video ready (${probed.durationSec.toFixed(1)}s · ${probed.width}×${probed.height}${ytSuffix}). Click Run Pipeline.`,
+          statusDetail: `Video ready (${probed.durationSec.toFixed(1)}s · ${probed.width}×${probed.height}${ytSuffix}). Click Generate.`,
         });
       } catch (err) {
         if (loadSeq !== sourceLoadSeqRef.current) return;
@@ -385,14 +390,14 @@ export function App() {
     const completedSteps: PipelineStepId[] = [];
     const outputs: RenderedClipOutput[] = [];
     const diagnostics: PipelineDiagnostics = createEmptyDiagnostics();
-    let currentStepId: PipelineStepId = 'step_1_fetch_clip';
-    let currentStepLabel = 'Step 1/5 (Fetch)';
+    let currentStepId: PipelineStepId = 'stage_1_base_video';
+    let currentStepLabel = 'Stage 1/5 (Base Video)';
     const stepLabels: Record<PipelineStepId, string> = {
-      step_1_fetch_clip: 'Step 1/5 (Fetch)',
-      step_2_clean_grade: 'Step 2/5 (Clean)',
-      step_3_translate_seo: 'Step 3/5 (Translate)',
-      step_4_voiceover: 'Step 4/5 (Voice)',
-      step_5_mux_output: 'Step 5/5 (Output)',
+      stage_1_base_video: 'Stage 1/5 (Base Video)',
+      stage_2_script_translate: 'Stage 2/5 (Script & Translate)',
+      stage_3_voiceover_sfx: 'Stage 3/5 (Voice & SFX)',
+      stage_4_grade_captions: 'Stage 4/5 (Grade & Captions)',
+      stage_5_final_output: 'Stage 5/5 (Final Output)',
     };
     const isActiveRun = () =>
       runSeq === pipelineRunSeqRef.current && !signal.aborted;
@@ -471,8 +476,8 @@ export function App() {
         // Keep current status if health check unavailable
       }
 
-      // STEP 1: Fetch & Inspect (requires real playable video + decoded canvas frames)
-      markStep('step_1_fetch_clip', 6, 'Step 1/5: Verifying source video and real duration...');
+      // STAGE 1: Clean Base Video Assembly (start dead-air trim, dynamic outro/logo detection, 9:16 subject framing, full duration)
+      markStep('stage_1_base_video', 6, 'Stage 1/5: Verifying source video and assembling base timeline...');
 
       let activeSource = sourceMedia;
       if (!activeSource) {
@@ -480,8 +485,12 @@ export function App() {
           activeSource = await resolveLinkToSourceMedia({
             rawInput: controls.videoUrl,
             signal,
-            onStatus: (msg) => markStep('step_1_fetch_clip', 10, `Step 1/5: ${msg}`),
+            onStatus: (msg) => markStep('stage_1_base_video', 10, `Stage 1/5: ${msg}`),
           });
+          if (!isActiveRun()) {
+            safeRevokeObjectUrl(activeSource.objectUrl);
+            return;
+          }
           replaceSourceMedia(activeSource);
         } else {
           throw new Error(
@@ -507,32 +516,26 @@ export function App() {
       diagnostics.sourceResolution = `${activeSource.width}×${activeSource.height}`;
       diagnostics.sourceSizeBytes = activeSource.sizeBytes;
 
-      if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
+      if (!isActiveRun()) throw new DOMException('Cancelled', 'AbortError');
 
       const { segments, inspectorModel, framesSampled } = await inspectAndSliceSegmentsStep1({
         source: activeSource,
+        customInstructions: controls.customAngle,
         onProgress: (detail) =>
-          markStep('step_1_fetch_clip', 16, `Step 1/5: ${detail}`),
+          markStep('stage_1_base_video', 14, `Stage 1/5: ${detail}`),
       });
       if (segments.length === 0 || framesSampled <= 0) {
         throw new Error(
-          'Step 1 could not extract real frames from the source video. Please upload a standard local MP4 or WebM file.'
+          'Stage 1 could not extract real frames from the source video. Please upload a standard local MP4 or WebM file.'
         );
       }
 
       diagnostics.step1FramesSampled = framesSampled;
-      pushDiagLog(
-        'step_1_fetch_clip',
-        `Verified ${activeSource.durationSec.toFixed(1)}s (${activeSource.width}×${activeSource.height}), sampled ${framesSampled} keyframes.`,
-        'ok'
-      );
-      completedSteps.push('step_1_fetch_clip');
 
-      // STEP 2: Visual Clean & Grade (requires real drawn canvas tiles + verified JPEG contact sheet)
       markStep(
-        'step_2_clean_grade',
-        24,
-        `Step 2/5: Cleaning, subject-safe framing & grading ${segments.length} clip${segments.length > 1 ? 's' : ''}...`
+        'stage_1_base_video',
+        20,
+        `Stage 1/5: Cleaning logos/outros and framing ${segments.length} base clip${segments.length > 1 ? 's' : ''}...`
       );
 
       const preparedClips = await cleanAndGradeClipsStep2({
@@ -540,16 +543,16 @@ export function App() {
         segments,
         inspectorModel,
         onProgress: (detail) =>
-          markStep('step_2_clean_grade', 32, `Step 2/5: ${detail}`),
+          markStep('stage_1_base_video', 26, `Stage 1/5: ${detail}`),
       });
 
-      if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
+      if (!isActiveRun()) throw new DOMException('Cancelled', 'AbortError');
       if (
         preparedClips.length === 0 ||
         preparedClips.some((c) => c.framesSampled <= 0 || c.contactSheetBytes <= 500)
       ) {
         throw new Error(
-          'Step 2 failed to draw readable graded frames onto the canvas. Please re-upload a standard MP4/WebM file.'
+          'Stage 1 failed to assemble readable framed video tiles. Please re-upload a standard MP4/WebM file.'
         );
       }
 
@@ -562,17 +565,17 @@ export function App() {
         0
       );
       pushDiagLog(
-        'step_2_clean_grade',
-        `Graded ${diagnostics.step2FramesRendered} vertical frames (contact sheet ${Math.round(diagnostics.contactSheetBytes / 1024)} KB).`,
+        'stage_1_base_video',
+        `Assembled ${activeSource.durationSec.toFixed(1)}s base video (${activeSource.width}×${activeSource.height}, S1:${framesSampled} keyframes, ${diagnostics.step2FramesRendered} framed tiles).`,
         'ok'
       );
-      completedSteps.push('step_2_clean_grade');
+      completedSteps.push('stage_1_base_video');
 
-      // STEP 3: Vision-to-Action + SEO (strictly max 1 external LLM/Vision API call per run)
+      // STAGE 2: Transcript, Strong 0-3s Hook & Translation + 5 SEO Cards (max 1 external LLM/Vision API call per run)
       markStep(
-        'step_3_translate_seo',
-        40,
-        'Step 3/5: Inspecting video frames & generating script + SEO metadata (1 API call max)...'
+        'stage_2_script_translate',
+        34,
+        'Stage 2/5: Building scene transcript, 0–3s hook, translation & SEO metadata...'
       );
 
       const activeYoutubeCtx = youtubeLinkContextRef.current;
@@ -591,26 +594,54 @@ export function App() {
             .filter(Boolean)
             .join(' | ')
         : controls.customAngle;
+      const effectiveOutputLang = controls.enableTranslate ? controls.language : 'en';
 
       let sharedNicheTrends: YouTubeTrendVideo[] = [];
       const clipMetadataList: TrendMetadata[] = [];
+      let transcriptSummaryTag = 'Local';
       for (let i = 0; i < preparedClips.length; i++) {
-        if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
+        if (!isActiveRun()) throw new DOMException('Cancelled', 'AbortError');
         const clip = preparedClips[i];
-        const stepPct = 44 + Math.round(((i + 0.5) / preparedClips.length) * 14);
+        const stepPctBase = 36 + Math.round((i / preparedClips.length) * 16);
         const clipLabel = `Clip ${clip.clipIndex}/${clip.totalClips}`;
 
+        // Step 2: Source transcript extraction (Local or NVIDIA — strictly 0 Gemini quota)
+        const extractedTranscript = await extractSourceTranscriptStep2({
+          clip,
+          sourceLabel: effectiveSourceLabel,
+          aiEngine: controls.aiEngine,
+          customAngle: effectiveCustomAngle,
+          signal,
+          onStatus: (detail) =>
+            markStep('stage_2_script_translate', stepPctBase, `Stage 2/5: ${detail}`, clipLabel),
+          onConnectionPatch: safePatchConnection,
+        });
+        if (i === 0) {
+          transcriptSummaryTag =
+            extractedTranscript.sourceMode === 'nvidia'
+              ? `NVIDIA (${extractedTranscript.modelUsed})`
+              : 'Local Timeline';
+        }
+
+        // Step 3 (Text): Dedicated Gemini translation + 0-3s hook + 5 SEO cards (0 Gemini calls if Translate is OFF)
         const meta = await translateClipAndBuildSeoStep3({
           clip,
           sourceLabel: effectiveSourceLabel,
           language: controls.language,
+          enableTranslate: controls.enableTranslate,
           aiEngine: controls.aiEngine,
           customAngle: effectiveCustomAngle,
           trends: sharedNicheTrends,
+          extractedTranscript,
           allowYouTubeLookup: i === 0,
           signal,
           onStatus: (detail) =>
-            markStep('step_3_translate_seo', stepPct, `Step 3/5: ${detail}`, clipLabel),
+            markStep(
+              'stage_2_script_translate',
+              stepPctBase + 6,
+              `Stage 2/5: ${detail}`,
+              clipLabel
+            ),
           onConnectionPatch: safePatchConnection,
         });
         if (i === 0 && meta.fetchedTrends && meta.fetchedTrends.length > 0) {
@@ -625,67 +656,85 @@ export function App() {
           (m) => !m.voiceover.trim() || !m.title.trim() || !m.description.trim()
         )
       ) {
-        throw new Error('Step 3 failed to produce complete narration and SEO metadata.');
+        throw new Error('Stage 2 failed to produce complete script, hook, and SEO metadata.');
       }
 
       const primaryMeta = clipMetadataList[0];
-      const quotaAfterStep3 = getRunQuotaStats();
-      diagnostics.aiCallsMade = quotaAfterStep3.llmCallsMade;
+      const quotaAfterStage2 = getRunQuotaStats();
+      diagnostics.aiCallsMade = quotaAfterStage2.llmCallsMade;
       diagnostics.aiMode = primaryMeta.aiSourceMode === 'live' ? 'live' : 'fallback';
       diagnostics.aiModel = primaryMeta.scriptEngine;
       diagnostics.aiNote = primaryMeta.aiFallbackReason ?? null;
       pushDiagLog(
-        'step_3_translate_seo',
+        'stage_2_script_translate',
         diagnostics.aiMode === 'live'
-          ? `AI Live Response (${quotaAfterStep3.llmCallsMade} call · ${primaryMeta.scriptEngine}).`
-          : `Local Fallback (${quotaAfterStep3.llmCallsMade} call · ${primaryMeta.aiFallbackReason || 'No cloud response'}).`,
+          ? `Transcript: ${transcriptSummaryTag} · Translation: ${primaryMeta.scriptEngine} (Gemini text calls: ${quotaAfterStage2.geminiTextCallsMade}).`
+          : `Transcript: ${transcriptSummaryTag} · Local Fallback (${primaryMeta.aiFallbackReason || 'No cloud response'} · Gemini text calls: ${quotaAfterStage2.geminiTextCallsMade}).`,
         diagnostics.aiMode === 'live' ? 'ok' : 'warn'
       );
-      completedSteps.push('step_3_translate_seo');
+      completedSteps.push('stage_2_script_translate');
 
-      // STEP 4: Commanding Voiceover (verified audible PCM audio track before Step 5)
+      // STAGE 3: Human-Like Natural Voiceover + Subtle SFX Layer
       const voiceResults: Awaited<
         ReturnType<typeof synthesizeCommandingVoiceover>
       >[] = [];
       for (let i = 0; i < preparedClips.length; i++) {
-        if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
+        if (!isActiveRun()) throw new DOMException('Cancelled', 'AbortError');
         const clip = preparedClips[i];
         const meta = clipMetadataList[i];
         const clipLabel = `Clip ${clip.clipIndex}/${clip.totalClips}`;
-        const stepPct = 60 + Math.round(((i + 0.5) / preparedClips.length) * 14);
+        const stepPct = 56 + Math.round(((i + 0.5) / preparedClips.length) * 14);
 
         let voice: Awaited<ReturnType<typeof synthesizeCommandingVoiceover>>;
-        try {
-          voice = await synthesizeCommandingVoiceover({
-            scriptText: meta.voiceover,
-            beats: meta.beats,
-            pacingBeats: clip.pacingBeats,
-            language: controls.language,
-            voiceGender: controls.voiceGender,
-            targetDurationSec: clip.lockedVisualDurationSec,
-            signal,
-            onStatus: (detail) =>
-              markStep('step_4_voiceover', stepPct, `Step 4/5: ${detail}`, clipLabel),
-          });
-        } catch (voiceErr) {
-          if (signal.aborted || (voiceErr as Error)?.name === 'AbortError') {
-            throw voiceErr;
-          }
+        if (!controls.enableVoiceover) {
           markStep(
-            'step_4_voiceover',
+            'stage_3_voiceover_sfx',
             stepPct,
-            'Step 4/5: Cloud TTS unavailable — continuing with synthesized studio audio...',
+            'Stage 3/5: Voiceover off — syncing subtle SFX and caption timings...',
             clipLabel
           );
           voice = createGuaranteedFallbackVoice({
             scriptText: meta.voiceover,
             beats: meta.beats,
             pacingBeats: clip.pacingBeats,
-            language: controls.language,
+            language: effectiveOutputLang,
             voiceGender: controls.voiceGender,
             targetDurationSec: clip.lockedVisualDurationSec,
-            reason: 'Fallback Audio',
+            reason: 'Voiceover Off — Subtle SFX',
           });
+        } else {
+          try {
+            voice = await synthesizeCommandingVoiceover({
+              scriptText: meta.voiceover,
+              beats: meta.beats,
+              pacingBeats: clip.pacingBeats,
+              language: effectiveOutputLang,
+              voiceGender: controls.voiceGender,
+              targetDurationSec: clip.lockedVisualDurationSec,
+              signal,
+              onStatus: (detail) =>
+                markStep('stage_3_voiceover_sfx', stepPct, `Stage 3/5: ${detail}`, clipLabel),
+            });
+          } catch (voiceErr) {
+            if (signal.aborted || (voiceErr as Error)?.name === 'AbortError') {
+              throw voiceErr;
+            }
+            markStep(
+              'stage_3_voiceover_sfx',
+              stepPct,
+              'Stage 3/5: Cloud TTS unavailable — continuing with studio audio...',
+              clipLabel
+            );
+            voice = createGuaranteedFallbackVoice({
+              scriptText: meta.voiceover,
+              beats: meta.beats,
+              pacingBeats: clip.pacingBeats,
+              language: effectiveOutputLang,
+              voiceGender: controls.voiceGender,
+              targetDurationSec: clip.lockedVisualDurationSec,
+              reason: 'Studio Audio Fallback',
+            });
+          }
         }
 
         if (
@@ -695,7 +744,7 @@ export function App() {
           !voice.pcmSamples ||
           voice.pcmSamples.length === 0
         ) {
-          throw new Error('Step 4 failed to synthesize a playable audio track.');
+          throw new Error('Stage 3 failed to synthesize a playable audio track.');
         }
 
         safePatchConnection({ voice: voice.voiceSource });
@@ -704,7 +753,7 @@ export function App() {
       }
 
       if (voiceResults.length !== preparedClips.length) {
-        throw new Error('Step 4 voiceover count did not match edited clips.');
+        throw new Error('Stage 3 audio track count did not match edited clips.');
       }
 
       const primaryVoice = voiceResults[0];
@@ -712,13 +761,20 @@ export function App() {
       diagnostics.audioSampleRate = primaryVoice.sampleRate;
       diagnostics.audioSource = primaryVoice.voiceEngine;
       pushDiagLog(
-        'step_4_voiceover',
+        'stage_3_voiceover_sfx',
         `Verified audio track (${primaryVoice.durationSec.toFixed(1)}s @ ${Math.round(primaryVoice.sampleRate / 1000)}kHz · ${primaryVoice.voiceSource}).`,
-        primaryVoice.voiceSource === 'Gemini-TTS' ? 'ok' : 'warn'
+        primaryVoice.voiceSource === 'Gemini-TTS' || !controls.enableVoiceover ? 'ok' : 'warn'
       );
-      completedSteps.push('step_4_voiceover');
+      completedSteps.push('stage_3_voiceover_sfx');
 
-      // STEP 5: Fast, Phone-Safe Mux & Output Deck (verified playable Blob > 1 KB)
+      // STAGE 4 (Adaptive Cinema Color Grading & Single-Layer Viral Captions) -> STAGE 5 (Final Full-Duration Output)
+      let stage4Completed = false;
+      markStep(
+        'stage_4_grade_captions',
+        72,
+        'Stage 4/5: Applying adaptive cinema color grade & single-layer viral captions...'
+      );
+
       for (let i = 0; i < preparedClips.length; i++) {
         if (!isActiveRun()) throw new DOMException('Cancelled', 'AbortError');
         const clip = preparedClips[i];
@@ -731,21 +787,32 @@ export function App() {
           clip,
           metadata: meta,
           voice,
-          language: controls.language,
+          language: effectiveOutputLang,
           signal,
           onProgress: (localPct, detail) => {
-            const overallPct =
-              75 +
-              Math.round(
-                ((i + localPct / 100) / Math.max(1, preparedClips.length)) * 24
-              );
-            markStep('step_5_mux_output', overallPct, `Step 5/5: ${detail}`, clipLabel);
+            const clipFraction = (i + localPct / 100) / Math.max(1, preparedClips.length);
+            if (localPct < 88 && i < preparedClips.length) {
+              const stage4Pct = 72 + Math.round(clipFraction * 18);
+              markStep('stage_4_grade_captions', stage4Pct, `Stage 4/5: ${detail}`, clipLabel);
+            } else {
+              if (!stage4Completed) {
+                stage4Completed = true;
+                completedSteps.push('stage_4_grade_captions');
+                pushDiagLog(
+                  'stage_4_grade_captions',
+                  'Completed adaptive cinema color grading & single-layer viral caption pass.',
+                  'ok'
+                );
+              }
+              const stage5Pct = Math.min(99, 91 + Math.round(((localPct - 88) / 12) * 8));
+              markStep('stage_5_final_output', stage5Pct, `Stage 5/5: ${detail}`, clipLabel);
+            }
           },
         });
 
         if (!rendered.blob || rendered.blob.size <= 1024 || rendered.durationSec <= 0) {
           throw new Error(
-            `Step 5 output validation failed (${rendered.blob?.size ?? 0} bytes). Please try Chrome or Safari desktop.`
+            `Stage 5 output validation failed (${rendered.blob?.size ?? 0} bytes). Please try Chrome or Safari desktop.`
           );
         }
 
@@ -763,7 +830,7 @@ export function App() {
           height: rendered.height,
           fps: rendered.fps,
           fileSizeBytes: rendered.blob.size,
-          language: controls.language,
+          language: effectiveOutputLang,
           voiceGender: controls.voiceGender,
           voiceEngine: voice.voiceEngine,
           voiceSource: voice.voiceSource,
@@ -776,12 +843,22 @@ export function App() {
         });
       }
 
-      if (runSeq !== pipelineRunSeqRef.current || signal.aborted) {
+      if (!stage4Completed) {
+        stage4Completed = true;
+        completedSteps.push('stage_4_grade_captions');
+        pushDiagLog(
+          'stage_4_grade_captions',
+          'Completed adaptive cinema color grading & single-layer viral caption pass.',
+          'ok'
+        );
+      }
+
+      if (!isActiveRun()) {
         outputs.forEach((o) => safeRevokeObjectUrl(o.videoUrl));
         return;
       }
       if (outputs.length === 0) {
-        throw new Error('Step 5 produced no playable output clips.');
+        throw new Error('Stage 5 produced no playable output clips.');
       }
 
       const primaryOut = outputs[0];
@@ -790,11 +867,11 @@ export function App() {
       diagnostics.outputDurationSec = primaryOut.durationSec;
       diagnostics.renderEngine = primaryOut.renderEngine;
       pushDiagLog(
-        'step_5_mux_output',
+        'stage_5_final_output',
         `Exported verified ${primaryOut.mimeType} (${(primaryOut.fileSizeBytes / (1024 * 1024)).toFixed(2)} MB, ${primaryOut.durationSec.toFixed(1)}s · ${primaryOut.renderEngine}).`,
         'ok'
       );
-      completedSteps.push('step_5_mux_output');
+      completedSteps.push('stage_5_final_output');
       replaceRenderedClips(outputs);
 
       const saved = saveRenderRecord({
@@ -825,9 +902,10 @@ export function App() {
       if (runSeq !== pipelineRunSeqRef.current || (err as Error).name === 'AbortError') return;
       const rawMsg =
         err instanceof Error ? err.message : 'Unexpected pipeline error occurred.';
-      const formattedMsg = rawMsg.startsWith('Step ')
-        ? rawMsg
-        : `${currentStepLabel}: ${rawMsg}`;
+      const formattedMsg =
+        rawMsg.startsWith('Stage ') || rawMsg.startsWith('Step ')
+          ? rawMsg
+          : `${currentStepLabel}: ${rawMsg}`;
       pushDiagLog(currentStepId, formattedMsg, 'error');
       setProgress((prev) => ({
         ...prev,
@@ -922,6 +1000,8 @@ export function App() {
                 language={controls.language}
                 voiceGender={controls.voiceGender}
                 aiEngine={controls.aiEngine}
+                enableTranslate={controls.enableTranslate}
+                enableVoiceover={controls.enableVoiceover}
                 customAngle={controls.customAngle}
                 canRun={canRun}
                 isRendering={isRendering}
@@ -933,6 +1013,12 @@ export function App() {
                 }
                 onAiEngineChange={(aiEngine) =>
                   setControls((prev) => ({ ...prev, aiEngine }))
+                }
+                onEnableTranslateChange={(enableTranslate) =>
+                  setControls((prev) => ({ ...prev, enableTranslate }))
+                }
+                onEnableVoiceoverChange={(enableVoiceover) =>
+                  setControls((prev) => ({ ...prev, enableVoiceover }))
                 }
                 onCustomAngleChange={(customAngle) =>
                   setControls((prev) => ({ ...prev, customAngle }))

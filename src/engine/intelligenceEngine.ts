@@ -2,6 +2,7 @@ import {
   extractJsonObject,
   fetchYouTubeTrendsFromApi,
   isRunQuotaExhausted,
+  probeStudioApiHealth,
   runSingleClipAiRequest,
 } from './modelRouter';
 import {
@@ -22,6 +23,7 @@ import type {
 interface AiTranslationSeoPayload {
   detected_topic?: string;
   youtube_search_query?: string;
+  scene_transcript?: string;
   voiceover?: string;
   beats?: { start_sec?: number; end_sec?: number; text?: string }[];
   title?: string;
@@ -29,6 +31,257 @@ interface AiTranslationSeoPayload {
   tags?: string | string[];
   hashtags?: string | string[];
   posting_time?: string;
+}
+
+type ClipSeoResult = TrendMetadata & { fetchedTrends?: YouTubeTrendVideo[] };
+
+interface CachedLiveSeoEntry {
+  metadata: ClipSeoResult;
+  provider: 'gemini' | 'nvidia' | 'none';
+  youtubeConnected: boolean;
+}
+
+const MAX_LIVE_SEO_CACHE_ENTRIES = 8;
+const liveClipSeoCache = new Map<string, CachedLiveSeoEntry>();
+
+function buildClipSeoCacheKey(params: {
+  clip: PreparedVisualClip;
+  sourceLabel: string;
+  language: OutputLanguage;
+  enableTranslate: boolean;
+  aiEngine: AiEnginePreference;
+  customAngle: string;
+}): string {
+  const sheet = params.clip.stampedContactSheetJpeg || '';
+  const mid = Math.floor(sheet.length / 2);
+  const sheetSig = `${sheet.length}:${sheet.slice(0, 48)}:${sheet.slice(mid, mid + 48)}:${sheet.slice(-48)}`;
+  return [
+    params.clip.clipIndex,
+    params.clip.totalClips,
+    params.clip.lockedVisualDurationSec.toFixed(2),
+    params.sourceLabel.trim(),
+    params.language,
+    params.enableTranslate ? 'tr1' : 'tr0',
+    params.aiEngine,
+    params.customAngle.trim(),
+    sheetSig,
+  ].join('|');
+}
+
+function storeLiveSeoCache(key: string, entry: CachedLiveSeoEntry): void {
+  if (liveClipSeoCache.size >= MAX_LIVE_SEO_CACHE_ENTRIES) {
+    const oldestKey = liveClipSeoCache.keys().next().value;
+    if (oldestKey !== undefined) liveClipSeoCache.delete(oldestKey);
+  }
+  liveClipSeoCache.set(key, entry);
+}
+
+export interface ExtractedTranscriptResult {
+  detectedTopic: string;
+  youtubeSearchQuery: string;
+  sceneTranscript: string;
+  sourceBeats: ScriptBeat[];
+  sourceMode: 'nvidia' | 'local';
+  modelUsed: string;
+  hasVisualGrounding: boolean;
+}
+
+interface RawTranscriptPayload {
+  detected_topic?: string;
+  youtube_search_query?: string;
+  scene_transcript?: string;
+  beats?: { start_sec?: number; end_sec?: number; text?: string }[];
+}
+
+const MAX_TRANSCRIPT_CACHE_ENTRIES = 8;
+const sourceTranscriptCache = new Map<string, ExtractedTranscriptResult>();
+
+function buildTranscriptCacheKey(params: {
+  clip: PreparedVisualClip;
+  sourceLabel: string;
+  customAngle: string;
+  allowNvidia: boolean;
+}): string {
+  const sheet = params.clip.stampedContactSheetJpeg || '';
+  const mid = Math.floor(sheet.length / 2);
+  const sheetSig = `${sheet.length}:${sheet.slice(0, 48)}:${sheet.slice(mid, mid + 48)}:${sheet.slice(-48)}`;
+  return [
+    params.clip.clipIndex,
+    params.clip.lockedVisualDurationSec.toFixed(2),
+    params.sourceLabel.trim(),
+    params.customAngle.trim(),
+    params.allowNvidia ? 'nv1' : 'nv0',
+    sheetSig,
+  ].join('|');
+}
+
+function storeTranscriptCache(key: string, value: ExtractedTranscriptResult): void {
+  if (sourceTranscriptCache.size >= MAX_TRANSCRIPT_CACHE_ENTRIES) {
+    const oldest = sourceTranscriptCache.keys().next().value;
+    if (oldest !== undefined) sourceTranscriptCache.delete(oldest);
+  }
+  sourceTranscriptCache.set(key, value);
+}
+
+/**
+ * STEP 2 (Transcript Extraction — Local / NVIDIA route, strictly 0 Gemini quota):
+ * Extracts the chronological source transcript & scene beats via NVIDIA NIM Vision
+ * when `NVIDIA_API_KEY` is configured, or prepares structured local scene beats
+ * directly from the browser timeline analysis with 0 API quota and 0 heavy downloads.
+ */
+export async function extractSourceTranscriptStep2(params: {
+  clip: PreparedVisualClip;
+  sourceLabel: string;
+  aiEngine: AiEnginePreference;
+  customAngle: string;
+  signal?: AbortSignal;
+  onStatus?: (detail: string) => void;
+  onConnectionPatch?: (patch: Partial<ConnectionStatusState>) => void;
+}): Promise<ExtractedTranscriptResult> {
+  const {
+    clip,
+    sourceLabel,
+    aiEngine,
+    customAngle,
+    signal,
+    onStatus,
+    onConnectionPatch,
+  } = params;
+
+  const targetDurSec = clip.lockedVisualDurationSec;
+  const maxSpeechSec = Math.max(2, targetDurSec - 0.3);
+  const frameCount = Math.max(6, clip.stampedTimestampsSec.length);
+  const health = await probeStudioApiHealth();
+  const allowNvidia =
+    health.nvidiaConfigured && aiEngine !== 'gemini-3.8-flash';
+
+  const tCacheKey = buildTranscriptCacheKey({
+    clip,
+    sourceLabel,
+    customAngle,
+    allowNvidia,
+  });
+  const cached = sourceTranscriptCache.get(tCacheKey);
+  if (cached) {
+    if (cached.sourceMode === 'nvidia') {
+      onConnectionPatch?.({ nvidia: 'Connected' });
+    }
+    return {
+      ...cached,
+      sourceBeats: cached.sourceBeats.map((b) => ({ ...b })),
+    };
+  }
+
+  const safeTopicHint =
+    extractReadableTopicFromLabel(sourceLabel, customAngle) || '';
+
+  // Primary Step-2 path when NVIDIA_API_KEY is configured: NVIDIA Vision transcript (0 Gemini quota)
+  if (allowNvidia && clip.stampedContactSheetJpeg) {
+    onStatus?.(
+      `Extracting visual scene transcript via NVIDIA NIM (0 Gemini quota · Clip ${clip.clipIndex}/${clip.totalClips})...`
+    );
+    const nvidiaModel: AiEnginePreference =
+      aiEngine !== 'auto'
+        ? aiEngine
+        : 'nvidia/nemotron-3.5-super-vl-120b-a12b';
+
+    const nvSystemPrompt = `You are a precise video scene analyst and visual transcriber.
+Inspect the ${frameCount} evenly spaced chronological frames (T=0.0s to T=${targetDurSec.toFixed(1)}s) and output a factual English scene-by-scene transcript of ONLY what is genuinely visible.
+NEVER invent unseen details, NEVER mention filenames or contact sheets. Return STRICT JSON ONLY.`;
+
+    const nvUserPrompt = `CLIP HINT: ${safeTopicHint || 'Identify strictly from visible frames'}
+TIMESTAMPS: ${clip.stampedTimestampsSec.map((t) => `${t.toFixed(1)}s`).join(', ')}
+CUSTOM EDITING FOCUS: ${customAngle.trim() || 'Capture the opening hook action, key mid-video turning points, and final reveal clearly.'}
+
+RETURN STRICT JSON ONLY:
+{
+  "detected_topic": "2-5 word real visible subject/action",
+  "youtube_search_query": "2-4 clean English YouTube search words for this niche",
+  "scene_transcript": "Chronological, natural English narration transcript covering the full ${targetDurSec.toFixed(1)}s video (finishing before ${maxSpeechSec.toFixed(1)}s)",
+  "beats": [
+    { "start_sec": 0.0, "end_sec": ${Math.min(3.0, maxSpeechSec * 0.25).toFixed(1)}, "text": "Opening visible scene beat" },
+    { "start_sec": ${Math.min(3.0, maxSpeechSec * 0.25).toFixed(1)}, "end_sec": ${maxSpeechSec.toFixed(1)}, "text": "Progression and payoff beat" }
+  ]
+}`;
+
+    const nvRes = await runSingleClipAiRequest({
+      preference: nvidiaModel,
+      systemPrompt: nvSystemPrompt,
+      userPrompt: nvUserPrompt,
+      imageBase64Jpeg: clip.stampedContactSheetJpeg,
+      signal,
+    });
+
+    if (nvRes?.rawText?.trim()) {
+      const parsed = extractJsonObject<RawTranscriptPayload>(nvRes.rawText);
+      const transcriptText = (parsed?.scene_transcript ?? '').trim();
+      if (parsed && transcriptText.length >= 12) {
+        onConnectionPatch?.({ nvidia: 'Connected' });
+        const beats = normalizeBeats(
+          parsed.beats,
+          transcriptText,
+          targetDurSec,
+          clip.pacingBeats
+        );
+        const result: ExtractedTranscriptResult = {
+          detectedTopic: (parsed.detected_topic ?? '').trim() || safeTopicHint,
+          youtubeSearchQuery:
+            (parsed.youtube_search_query ?? '').trim() ||
+            (parsed.detected_topic ?? '').trim() ||
+            safeTopicHint ||
+            'viral shorts explained',
+          sceneTranscript: transcriptText,
+          sourceBeats: beats,
+          sourceMode: 'nvidia',
+          modelUsed: nvRes.modelUsed,
+          hasVisualGrounding: true,
+        };
+        storeTranscriptCache(tCacheKey, {
+          ...result,
+          sourceBeats: result.sourceBeats.map((b) => ({ ...b })),
+        });
+        return result;
+      }
+      onConnectionPatch?.({ nvidia: 'Fallback' });
+    } else if (nvRes) {
+      onConnectionPatch?.({
+        nvidia: nvRes.corsBlocked
+          ? 'CORS-Blocked'
+          : nvRes.keyMissing
+          ? 'Key-Missing'
+          : nvRes.quotaExhausted
+          ? 'Quota-Limit'
+          : 'Fallback',
+      });
+    }
+  }
+
+  // Zero-quota local timeline transcript fallback (0 API calls, 0 heavy browser downloads)
+  onStatus?.(
+    `Preparing local timeline transcript & scene beats (0 API quota · Clip ${clip.clipIndex}/${clip.totalClips})...`
+  );
+  const localSeed = generateOfflineDirectTranslationAndMetadata({
+    clip,
+    sourceLabel,
+    language: 'en',
+    customAngle,
+    trends: [],
+    fallbackReason: 'Local Timeline Transcript',
+  });
+  const localResult: ExtractedTranscriptResult = {
+    detectedTopic: safeTopicHint,
+    youtubeSearchQuery: safeTopicHint || 'viral shorts explained',
+    sceneTranscript: localSeed.voiceover,
+    sourceBeats: localSeed.beats,
+    sourceMode: 'local',
+    modelUsed: 'Local Timeline Analyzer',
+    hasVisualGrounding: false,
+  };
+  storeTranscriptCache(tCacheKey, {
+    ...localResult,
+    sourceBeats: localResult.sourceBeats.map((b) => ({ ...b })),
+  });
+  return localResult;
 }
 
 export async function fetchLiveYouTubeTrends(
@@ -151,10 +404,11 @@ function enforcePunchyOpeningHook(params: {
     .map((s) => s.trim())
     .filter(Boolean);
   const firstSentence = sentences[0] ?? trimmedVo;
+  // Preserve genuine grounded AI hooks; upgrade only truly empty or weak generic openers
   const needsUpgrade =
     !firstSentence ||
     WEAK_OPENER_REGEX.test(firstSentence) ||
-    firstSentence.length < 14;
+    firstSentence.length < 10;
 
   if (!needsUpgrade) {
     return { voiceover: trimmedVo, beats: params.beats };
@@ -198,6 +452,61 @@ function enforcePunchyOpeningHook(params: {
       : normalizeBeats(undefined, nextVoiceover, targetDurationSec);
 
   return { voiceover: nextVoiceover, beats: nextBeats };
+}
+
+/**
+ * Calibrates spoken narration cleanly to the clip's actual duration so speech completes
+ * natural sentences without mid-word cutoffs or unnatural fast-forwarding.
+ */
+function calibrateScriptLengthToDuration(params: {
+  voiceover: string;
+  beats: ScriptBeat[];
+  language: OutputLanguage;
+  targetDurationSec: number;
+  pacingBeats?: PacingBeat[];
+}): { voiceover: string; beats: ScriptBeat[] } {
+  const { voiceover, beats, language, targetDurationSec, pacingBeats } = params;
+  const maxSpeechSec = Math.max(1.8, targetDurationSec - 0.28);
+  const maxWordsPerSec = language === 'hi' ? 2.95 : 3.2;
+  const maxWords = Math.max(10, Math.round(maxSpeechSec * maxWordsPerSec));
+
+  const words = voiceover.trim().split(/\s+/).filter(Boolean);
+  if (words.length <= maxWords) {
+    return { voiceover: voiceover.trim(), beats };
+  }
+
+  const sentences = voiceover
+    .trim()
+    .split(/(?<=[.!?।])\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const keptSentences: string[] = [];
+  let runningWords = 0;
+  for (const s of sentences) {
+    const sWords = s.split(/\s+/).filter(Boolean).length;
+    if (keptSentences.length === 0 || runningWords + sWords <= maxWords) {
+      keptSentences.push(s);
+      runningWords += sWords;
+    } else {
+      break;
+    }
+  }
+
+  let calibratedVo = keptSentences.join(' ').trim();
+  const calibratedWords = calibratedVo.split(/\s+/).filter(Boolean);
+  if (calibratedWords.length > maxWords + 4) {
+    const endPunct = language === 'hi' ? '।' : '.';
+    calibratedVo = `${calibratedWords.slice(0, maxWords).join(' ').replace(/[,:;—-]+$/, '')}${endPunct}`;
+  }
+
+  const calibratedBeats = normalizeBeats(
+    undefined,
+    calibratedVo,
+    targetDurationSec,
+    pacingBeats
+  );
+  return { voiceover: calibratedVo, beats: calibratedBeats };
 }
 
 function ensurePopulatedField(
@@ -254,6 +563,7 @@ function formatHour12(hour24: number): string {
 function customizeSeoWithNicheYouTubeTrends(params: {
   detectedTopic: string;
   language: OutputLanguage;
+  isLongExplainer: boolean;
   title: string;
   description: string;
   tags: string;
@@ -267,7 +577,7 @@ function customizeSeoWithNicheYouTubeTrends(params: {
   hashtags: string;
   postingTime: string;
 } {
-  const { detectedTopic, language, trends } = params;
+  const { detectedTopic, language, isLongExplainer, trends } = params;
   if (trends.length === 0) {
     return {
       title: params.title,
@@ -290,10 +600,11 @@ function customizeSeoWithNicheYouTubeTrends(params: {
     const estEnd = (estStart + 2) % 24;
     const istStart = (avgUtcHour + 5) % 24;
     const istEnd = (istStart + 2) % 24;
+    const formatTag = isLongExplainer ? 'Explainer' : 'Shorts';
     postingTime =
       language === 'hi'
         ? `यूट्यूब ट्रेंड पीक (${trends.length} लाइव वीडियो): ${formatHour12(estStart)} – ${formatHour12(estEnd)} EST | ${formatHour12(istStart)} – ${formatHour12(istEnd)} IST`
-        : `YouTube US Niche Peak (${trends.length} live videos · ${detectedTopic || 'Topic'}): ${formatHour12(estStart)} – ${formatHour12(estEnd)} EST | ${formatHour12(istStart)} – ${formatHour12(istEnd)} IST`;
+        : `YouTube US ${formatTag} Peak (${trends.length} live videos · ${detectedTopic || 'Topic'}): ${formatHour12(estStart)} – ${formatHour12(estEnd)} EST | ${formatHour12(istStart)} – ${formatHour12(istEnd)} IST`;
   }
 
   // Keep Hindi Title, Description, Tags, Hashtags, and Upload Time strictly in Hindi (no English tag injection)
@@ -372,9 +683,11 @@ export async function translateClipAndBuildSeoStep3(params: {
   clip: PreparedVisualClip;
   sourceLabel: string;
   language: OutputLanguage;
+  enableTranslate?: boolean;
   aiEngine: AiEnginePreference;
   customAngle: string;
   trends: YouTubeTrendVideo[];
+  extractedTranscript?: ExtractedTranscriptResult;
   allowYouTubeLookup?: boolean;
   signal?: AbortSignal;
   onStatus?: (detail: string) => void;
@@ -383,19 +696,153 @@ export async function translateClipAndBuildSeoStep3(params: {
   const {
     clip,
     sourceLabel,
-    language,
+    language: requestedLanguage,
+    enableTranslate = true,
     aiEngine,
     customAngle,
     trends: preloadedTrends,
+    extractedTranscript: suppliedTranscript,
     allowYouTubeLookup = true,
     signal,
     onStatus,
     onConnectionPatch,
   } = params;
 
+  const language: OutputLanguage = enableTranslate ? requestedLanguage : 'en';
+  const cacheKey = buildClipSeoCacheKey({
+    clip,
+    sourceLabel,
+    language,
+    enableTranslate,
+    aiEngine,
+    customAngle,
+  });
+  const cachedLive = liveClipSeoCache.get(cacheKey);
+  if (cachedLive) {
+    if (cachedLive.provider === 'gemini') {
+      onConnectionPatch?.({ gemini: 'Connected' });
+    } else if (cachedLive.provider === 'nvidia') {
+      onConnectionPatch?.({ nvidia: 'Connected' });
+    }
+    if (cachedLive.youtubeConnected) {
+      onConnectionPatch?.({ youtube: 'Connected' });
+    }
+    onStatus?.(
+      `Reusing verified script & SEO for unchanged clip (0 extra API calls)...`
+    );
+    return {
+      ...cachedLive.metadata,
+      beats: cachedLive.metadata.beats.map((b) => ({ ...b })),
+      fetchedTrends: cachedLive.metadata.fetchedTrends
+        ? [...cachedLive.metadata.fetchedTrends]
+        : undefined,
+    };
+  }
+
+  // Step 2: Ensure we have the Local or NVIDIA extracted source transcript first (0 Gemini quota)
+  const extractedTranscript =
+    suppliedTranscript ??
+    (await extractSourceTranscriptStep2({
+      clip,
+      sourceLabel,
+      aiEngine,
+      customAngle,
+      signal,
+      onStatus,
+      onConnectionPatch,
+    }));
+
   const targetDurSec = clip.lockedVisualDurationSec;
   const maxSpeechSec = Math.max(2, targetDurSec - 0.3);
   const isLongExplainer = targetDurSec > 45;
+
+  // Quota-saving shortcut when Translate is OFF: build grounded English script + 5 SEO cards directly
+  // from Step 2 (NVIDIA or Local transcript) spending strictly 0 Gemini text quota.
+  if (!enableTranslate) {
+    let directTrends = preloadedTrends;
+    if (allowYouTubeLookup && !isRunQuotaExhausted() && directTrends.length === 0) {
+      const q =
+        extractedTranscript.youtubeSearchQuery ||
+        extractedTranscript.detectedTopic ||
+        extractReadableTopicFromLabel(sourceLabel, customAngle) ||
+        'viral shorts explained';
+      const ytRes = await fetchYouTubeTrendsFromApi(q, signal);
+      directTrends = ytRes.items;
+      onConnectionPatch?.({ youtube: ytRes.connected ? 'Connected' : 'Fallback' });
+    }
+
+    const baseSeo = generateOfflineDirectTranslationAndMetadata({
+      clip,
+      sourceLabel,
+      language: 'en',
+      customAngle: extractedTranscript.detectedTopic || customAngle,
+      trends: directTrends,
+      fallbackReason:
+        extractedTranscript.sourceMode === 'nvidia'
+          ? undefined
+          : 'Translate Off (0 Gemini text quota)',
+    });
+    const hookedDirect = enforcePunchyOpeningHook({
+      voiceover: extractedTranscript.sceneTranscript || baseSeo.voiceover,
+      beats:
+        extractedTranscript.sourceBeats.length > 0
+          ? extractedTranscript.sourceBeats
+          : baseSeo.beats,
+      detectedTopic:
+        extractedTranscript.detectedTopic ||
+        extractReadableTopicFromLabel(sourceLabel, customAngle),
+      language: 'en',
+      targetDurationSec: targetDurSec,
+    });
+    const calibratedDirect = calibrateScriptLengthToDuration({
+      voiceover: hookedDirect.voiceover,
+      beats: hookedDirect.beats,
+      language: 'en',
+      targetDurationSec: targetDurSec,
+      pacingBeats: clip.pacingBeats,
+    });
+    const customizedDirect = customizeSeoWithNicheYouTubeTrends({
+      detectedTopic: extractedTranscript.detectedTopic,
+      language: 'en',
+      isLongExplainer,
+      title: baseSeo.title,
+      description: baseSeo.description,
+      tags: baseSeo.tags,
+      hashtags: baseSeo.hashtags,
+      postingTime: baseSeo.postingTime,
+      trends: directTrends,
+    });
+    const directOut: ClipSeoResult = {
+      ...baseSeo,
+      voiceover: calibratedDirect.voiceover,
+      beats: calibratedDirect.beats,
+      title: customizedDirect.title,
+      description: customizedDirect.description,
+      tags: customizedDirect.tags,
+      hashtags: customizedDirect.hashtags,
+      postingTime: customizedDirect.postingTime,
+      scriptEngine: `${extractedTranscript.modelUsed} · Translate Off (0 Gemini text quota)`,
+      aiSourceMode: extractedTranscript.sourceMode === 'nvidia' ? 'live' : 'fallback',
+      aiFallbackReason:
+        extractedTranscript.sourceMode === 'nvidia'
+          ? undefined
+          : 'Translate Off (0 Gemini text quota)',
+      youtubeTrendsCount: directTrends.length,
+      fetchedTrends: directTrends,
+    };
+    if (extractedTranscript.sourceMode === 'nvidia') {
+      storeLiveSeoCache(cacheKey, {
+        metadata: {
+          ...directOut,
+          beats: directOut.beats.map((b) => ({ ...b })),
+          fetchedTrends: [...directTrends],
+        },
+        provider: 'nvidia',
+        youtubeConnected: directTrends.length > 0,
+      });
+    }
+    return directOut;
+  }
   // Scale spoken word budget cleanly for both short clips and 1-2+ minute deep explainers
   const wordsPerSec = isLongExplainer
     ? language === 'hi'
@@ -414,10 +861,11 @@ export async function translateClipAndBuildSeoStep3(params: {
     language === 'hi'
       ? 'Hindi (pure, punchy, dramatic Devanagari Hindi)'
       : 'English (USA — sharp, dramatic, high-emotion American storytelling English)';
-  const strictLanguageRule =
-    language === 'hi'
-      ? 'Write voiceover, beats, title, description, tags, hashtags, and posting_time STRICTLY in Devanagari Hindi (keeping only EST/IST timezone abbreviations).'
-      : 'Write voiceover, beats, title, description, tags, hashtags, and posting_time STRICTLY in natural American English (USA).';
+  const strictLanguageRule = enableTranslate
+    ? language === 'hi'
+      ? 'Genuinely translate & adapt voiceover, scene beats, captions, title, description, tags, hashtags, and posting_time STRICTLY into natural Devanagari Hindi (keeping only EST/IST timezone abbreviations).'
+      : 'Genuinely translate & adapt voiceover, scene beats, captions, title, description, tags, hashtags, and posting_time STRICTLY into natural American English (USA).'
+    : 'Keep voiceover, beats, title, description, tags, hashtags, and posting_time in crisp, grounded English matching the original visible scenes.';
   const pacingBeats = clip.pacingBeats ?? [];
   const hookEndSec = Number(
     pacingBeats[0]
@@ -502,33 +950,45 @@ export async function translateClipAndBuildSeoStep3(params: {
     : 'viral YouTube Shorts & Reels explainer';
   const gridLabel = frameCount >= 12 ? '4x3' : '3x3';
 
-  const systemPrompt = `You are a top viral YouTube ${isLongExplainer ? 'Explainer & Shorts' : 'Shorts & Reels'} creator and SEO strategist known for bold, fast, suspenseful, scroll-stopping storytelling.
-You are inspecting a ${gridLabel} contact sheet of ${frameCount} evenly spaced edited frames (timestamps T=0.0s to T=${targetDurSec.toFixed(1)}s) taken directly from the user's trimmed ${formatLabel}.
+  const systemPrompt = `You are a top viral YouTube ${isLongExplainer ? 'Explainer & Shorts' : 'Shorts & Reels'} creator and SEO strategist known for bold, natural, suspenseful, scroll-stopping storytelling.
+You are inspecting a ${gridLabel} contact sheet of ${frameCount} evenly spaced edited frames (timestamps T=0.0s to T=${targetDurSec.toFixed(1)}s) taken directly from the prepared ${formatLabel}.
 
-MANDATORY SCROLL-STOPPING HOOK, SCENE-BY-SCENE BREAKDOWN & VISUAL CONTINUITY RULES:
-1. STRICT VISUAL GROUNDING: Describe ONLY real people, animals, objects, locations, and physical actions unmistakably visible in the ${frameCount} frames. NEVER invent unseen props (never say "basket", "टोकरी", "box", "crayon", or random items unless clearly visible).
+MANDATORY STAGE-2 TRANSCRIPT, 0–3s HOOK, CUSTOM EDITING & TRANSLATION RULES:
+1. CLEAN SCENE-BY-SCENE TRANSCRIPT & STRICT VISUAL GROUNDING: First build a factual scene-by-scene transcript of ONLY real people, animals, objects, locations, and physical actions unmistakably visible in the ${frameCount} frames. NEVER invent unseen props.
 2. EXPLOSIVE 0–3s SUSPENSE HOOK: Scene 1 / Beat 1 (0.0s to ${hookEndSec}s) MUST make viewers stop scrolling immediately—a bold, urgent, high-tension curiosity hook tied directly to Frame 1. NEVER use slow intros like "In this video", "Watch this clip", "Here we see", or "इस वीडियो में".
-3. ${isLongExplainer ? `ORDERED SCENE-BY-SCENE ARC & CONTINUITY (${targetBeatCount} SCENES): Break the narration into ordered chronological scenes matching the ORDERED SCENE & CAMERA PLAN below (hook_impact -> clean_cut / zoom_accent / jump_trim_pause -> twist_transition -> payoff_reveal) across ALL ${frameCount} frames. Keep causal continuity so every scene flows naturally into the next camera focus without abrupt topic resets.` : `ORDERED SCENE-BY-SCENE CONTINUITY (${targetBeatCount} SCENES): Align each crisp, emotional narration beat with the ORDERED SCENE & CAMERA PLAN across Frames 1–${frameCount} so each scene's visible action naturally leads into the next cut, escalating tension into a sharp final payoff.`}
-4. ZERO FILLER OR CANNED TEXT: Strictly FORBIDDEN phrases include "opening frame", "turning point", "second mark", "core detail", "wasted motion", "contact sheet", or raw filenames like "1000179945".
-5. FULL-DURATION PACING FIT: Write ~${targetWordCount} crisp, energetic spoken words tailored for confident, engaging delivery so narration covers the entire ${targetDurSec.toFixed(1)}s timeline smoothly and finishes cleanly before ${maxSpeechSec.toFixed(1)}s.
-6. STRICT LANGUAGE LOCK: ${strictLanguageRule} Return complete, non-empty values for Title, Description, Tags, Hashtags, and Upload Time (EST/IST). Return ONLY valid JSON.`;
+3. ${isLongExplainer ? `ORDERED SCENE-BY-SCENE ARC & CONTINUITY (${targetBeatCount} SCENES): Break the narration into ordered chronological scenes matching the ORDERED SCENE & CAMERA PLAN below across ALL ${frameCount} frames with natural human pacing and causal flow.` : `ORDERED SCENE-BY-SCENE CONTINUITY (${targetBeatCount} SCENES): Align each crisp, expressive narration beat with the ORDERED SCENE & CAMERA PLAN across Frames 1–${frameCount} so tension builds into a sharp final payoff.`}
+4. HONOR CUSTOM EDITING INSTRUCTIONS: Follow any user-supplied Custom Editing Instructions closely for tone, angle, pacing, and key points to emphasize.
+5. ZERO FILLER OR CANNED TEXT: Strictly FORBIDDEN phrases include "opening frame", "turning point", "second mark", "core detail", "wasted motion", "contact sheet", or raw filenames.
+6. FULL-DURATION PACING FIT: Write ~${targetWordCount} natural, conversational spoken words tailored for warm human delivery so narration covers the full ${targetDurSec.toFixed(1)}s timeline smoothly and finishes cleanly before ${maxSpeechSec.toFixed(1)}s.
+7. STRICT LANGUAGE LOCK: ${strictLanguageRule} Return complete, non-empty values for Title, Description, Tags, Hashtags, and Upload Time (EST/IST). Return ONLY valid JSON.`;
 
   const visualSummaryText = clip.visualSummary
     ? `${clip.visualSummary.orientation}, ${clip.visualSummary.pacing} pacing, ${clip.visualSummary.sceneCutCount} scene cuts, ${clip.visualSummary.lighting} lighting`
     : 'vertical dynamic video';
 
-  const userPrompt = `CLIP HINT: ${safeTopicHint}
+  const extractedTranscriptBlock = extractedTranscript.hasVisualGrounding
+    ? `STEP-2 EXTRACTED SOURCE TRANSCRIPT (${extractedTranscript.modelUsed}):
+Topic: ${extractedTranscript.detectedTopic || safeTopicHint}
+Transcript: ${extractedTranscript.sceneTranscript}
+Source Beats: ${extractedTranscript.sourceBeats
+        .map((b) => `[${b.startSec.toFixed(1)}s-${b.endSec.toFixed(1)}s] ${b.text}`)
+        .join(' | ')}`
+    : `STEP-2 LOCAL TIMELINE PLAN: ${extractedTranscript.sceneTranscript}`;
+
+  const userPrompt = `CLIP HINT: ${extractedTranscript.detectedTopic || safeTopicHint}
 CLIP SEGMENT: Clip ${clip.clipIndex} of ${clip.totalClips} (edited duration: ${targetDurSec.toFixed(1)}s, ${frameCount} frame timestamps: ${clip.stampedTimestampsSec.map((t) => `${t.toFixed(1)}s`).join(', ')})
+${extractedTranscriptBlock}
 ORDERED SCENE & CAMERA PLAN: ${pacingSummaryCue}
 DETECTED VISUAL PACING: ${visualSummaryText}
-OUTPUT LANGUAGE: ${languageName}
-KEY POINTS TO KEEP: ${customAngle.trim() || `Open 0-${hookEndSec}s with a sharp suspense curiosity hook tied strictly to Frame 1, follow the ORDERED SCENE & CAMERA PLAN with smooth visual continuity from scene to scene across all ${frameCount} frames, and land a crisp payoff at ${maxSpeechSec.toFixed(1)}s.`}
+TRANSLATION MODE: Translate & adapt into ${languageName}
+CUSTOM EDITING INSTRUCTIONS: ${customAngle.trim() || `Open 0-${hookEndSec}s with a sharp suspense curiosity hook tied strictly to Frame 1, follow the ORDERED SCENE & CAMERA PLAN across all ${frameCount} frames, and land a crisp payoff at ${maxSpeechSec.toFixed(1)}s.`}
 
 RETURN STRICT JSON ONLY:
 {
   "detected_topic": "Exact real subject/action clearly visible on screen (2-5 words)",
   "youtube_search_query": "2-4 clean English YouTube search words for this exact niche",
-  "voiceover": "Direct-to-viewer narration strictly grounded in the ${frameCount} frames: punchy 0-${hookEndSec}s Frame-1 curiosity hook + full-length beat-aligned explanation across Frames 2-${frameCount} (~${targetWordCount} words, finishes before ${maxSpeechSec.toFixed(1)}s) in ${languageName}",
+  "scene_transcript": "Concise chronological scene-by-scene visual transcript across Frames 1-${frameCount}",
+  "voiceover": "Natural, expressive human narration grounded in scene_transcript: punchy 0-${hookEndSec}s Frame-1 curiosity hook + full-length beat-aligned explanation (~${targetWordCount} words, finishes before ${maxSpeechSec.toFixed(1)}s) in ${languageName}",
   "beats": [
 ${exampleBeatsJson}
   ],
@@ -539,15 +999,27 @@ ${exampleBeatsJson}
   "posting_time": "Best Upload Window with both USA EST and India IST peak hours strictly in ${languageName}"
 }`;
 
+  // Step 3 Dedicated Gemini Role: translate the extracted transcript into the target language + 0-3s hook + 5 SEO cards.
+  // When Step 2 already extracted a grounded visual transcript via NVIDIA, route Step 3 strictly to Gemini (text-only) to save quota.
+  const translationPreference: AiEnginePreference =
+    extractedTranscript.sourceMode === 'nvidia' || aiEngine === 'auto'
+      ? 'gemini-3.8-flash'
+      : aiEngine;
+  const attachContactSheet = !extractedTranscript.hasVisualGrounding;
+
   onStatus?.(
-    `Analyzing ${frameCount} edited video frames for real objects & action beats (Clip ${clip.clipIndex}/${clip.totalClips})...`
+    attachContactSheet
+      ? `Translating & crafting 0–3s hook + 5 SEO cards (${languageName})...`
+      : `Translating Step-2 transcript via Gemini (text-only quota saver · ${languageName})...`
   );
 
   const aiResponse = await runSingleClipAiRequest({
-    preference: aiEngine,
+    preference: translationPreference,
     systemPrompt,
     userPrompt,
-    imageBase64Jpeg: clip.stampedContactSheetJpeg || undefined,
+    imageBase64Jpeg: attachContactSheet
+      ? clip.stampedContactSheetJpeg || undefined
+      : undefined,
     signal,
   });
 
@@ -581,6 +1053,8 @@ ${exampleBeatsJson}
     let fallbackTrends = preloadedTrends;
     if (allowYouTubeLookup && !isRunQuotaExhausted() && fallbackTrends.length === 0) {
       const fallbackQuery =
+        extractedTranscript.youtubeSearchQuery ||
+        extractedTranscript.detectedTopic ||
         extractReadableTopicFromLabel(sourceLabel, customAngle) ||
         (language === 'hi' ? 'viral shorts explainer hindi' : 'viral shorts explained');
       const ytRes = await fetchYouTubeTrendsFromApi(fallbackQuery, signal);
@@ -592,21 +1066,38 @@ ${exampleBeatsJson}
       clip,
       sourceLabel,
       language,
-      customAngle,
+      customAngle: extractedTranscript.detectedTopic || customAngle,
       trends: fallbackTrends,
       fallbackReason: aiResponse?.errorReason ?? 'Local mode',
     });
+    const useGroundedTranscript =
+      language === 'en' &&
+      extractedTranscript.hasVisualGrounding &&
+      extractedTranscript.sceneTranscript.trim().length >= 12;
     const hookedOffline = enforcePunchyOpeningHook({
-      voiceover: offlineOut.voiceover,
-      beats: offlineOut.beats,
-      detectedTopic: extractReadableTopicFromLabel(sourceLabel, customAngle),
+      voiceover: useGroundedTranscript
+        ? extractedTranscript.sceneTranscript
+        : offlineOut.voiceover,
+      beats: useGroundedTranscript
+        ? extractedTranscript.sourceBeats
+        : offlineOut.beats,
+      detectedTopic:
+        extractedTranscript.detectedTopic ||
+        extractReadableTopicFromLabel(sourceLabel, customAngle),
       language,
       targetDurationSec: targetDurSec,
     });
-    return {
-      ...offlineOut,
+    const calibratedOffline = calibrateScriptLengthToDuration({
       voiceover: hookedOffline.voiceover,
       beats: hookedOffline.beats,
+      language,
+      targetDurationSec: targetDurSec,
+      pacingBeats: clip.pacingBeats,
+    });
+    return {
+      ...offlineOut,
+      voiceover: calibratedOffline.voiceover,
+      beats: calibratedOffline.beats,
       fetchedTrends: fallbackTrends,
     };
   }
@@ -642,10 +1133,17 @@ ${exampleBeatsJson}
       language,
       targetDurationSec: targetDurSec,
     });
-    return {
-      ...offlineOut,
+    const calibratedOffline = calibrateScriptLengthToDuration({
       voiceover: hookedOffline.voiceover,
       beats: hookedOffline.beats,
+      language,
+      targetDurationSec: targetDurSec,
+      pacingBeats: clip.pacingBeats,
+    });
+    return {
+      ...offlineOut,
+      voiceover: calibratedOffline.voiceover,
+      beats: calibratedOffline.beats,
       fetchedTrends: fallbackTrends,
     };
   }
@@ -689,12 +1187,19 @@ ${exampleBeatsJson}
     targetDurSec,
     clip.pacingBeats
   );
-  const { voiceover, beats } = enforcePunchyOpeningHook({
+  const hookedLive = enforcePunchyOpeningHook({
     voiceover: rawVoiceover,
     beats: rawBeats,
     detectedTopic: detectedTopic || extractReadableTopicFromLabel(sourceLabel, customAngle),
     language,
     targetDurationSec: targetDurSec,
+  });
+  const { voiceover, beats } = calibrateScriptLengthToDuration({
+    voiceover: hookedLive.voiceover,
+    beats: hookedLive.beats,
+    language,
+    targetDurationSec: targetDurSec,
+    pacingBeats: clip.pacingBeats,
   });
 
   const rawPostingTime = ensurePopulatedField(
@@ -710,6 +1215,7 @@ ${exampleBeatsJson}
   const customizedSeo = customizeSeoWithNicheYouTubeTrends({
     detectedTopic,
     language,
+    isLongExplainer,
     title: ensurePopulatedField(parsed.title, offlineDefaults.title, 6).slice(0, 100),
     description: ensurePopulatedField(parsed.description, offlineDefaults.description, 16),
     tags: normalizeCommaList(parsed.tags, offlineDefaults.tags),
@@ -718,7 +1224,7 @@ ${exampleBeatsJson}
     trends: activeTrends,
   });
 
-  return {
+  const liveMetadata: ClipSeoResult = {
     voiceover,
     beats,
     title: ensurePopulatedField(customizedSeo.title, offlineDefaults.title, 6).slice(0, 100),
@@ -732,4 +1238,16 @@ ${exampleBeatsJson}
     youtubeTrendsCount: activeTrends.length,
     fetchedTrends: activeTrends,
   };
+
+  storeLiveSeoCache(cacheKey, {
+    metadata: {
+      ...liveMetadata,
+      beats: liveMetadata.beats.map((b) => ({ ...b })),
+      fetchedTrends: [...activeTrends],
+    },
+    provider: aiResponse.provider,
+    youtubeConnected: activeTrends.length > 0,
+  });
+
+  return liveMetadata;
 }

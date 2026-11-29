@@ -103,14 +103,16 @@ export function VideoSourceCard({
               disabled={disabled || isFetchingLink}
               value={videoUrl}
               onFocus={() => {
+                if (disabled) return;
                 if (sourceType !== 'link') onSourceTypeChange('link');
               }}
               onChange={(e) => {
+                if (disabled) return;
                 if (sourceType !== 'link') onSourceTypeChange('link');
                 onVideoUrlChange(e.target.value);
               }}
               placeholder="Paste video link or share text..."
-              className="w-full rounded-xl border-2 border-[#3D5AFE] bg-white pl-3.5 pr-9 py-2.5 text-sm font-semibold text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none disabled:opacity-55 resize-none"
+              className="w-full rounded-xl border-2 border-[#3D5AFE] bg-white pl-3.5 pr-9 py-2.5 text-sm font-semibold text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none disabled:opacity-55 disabled:cursor-not-allowed resize-none"
             />
             {videoUrl && !disabled && !isFetchingLink && (
               <button
@@ -143,7 +145,7 @@ export function VideoSourceCard({
                 type="button"
                 disabled={disabled || isFetchingLink}
                 onClick={onFetchLinkPreview}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border-2 border-[#3D5AFE] bg-[#3D5AFE] hover:bg-[#2F49E6] text-white text-xs font-extrabold transition-colors disabled:opacity-55 cursor-pointer whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border-2 border-[#3D5AFE] bg-[#3D5AFE] hover:bg-[#2F49E6] text-white text-xs font-extrabold transition-colors disabled:opacity-55 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap shrink-0"
               >
                 {isFetchingLink ? (
                   <>
@@ -220,7 +222,7 @@ export function VideoSourceCard({
                 type="button"
                 disabled={disabled}
                 onClick={() => inputRef.current?.click()}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-white text-[#3D5AFE] border-2 border-[#3D5AFE] hover:bg-[#3D5AFE] hover:text-white disabled:opacity-50 transition-colors whitespace-nowrap cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-white text-[#3D5AFE] border-2 border-[#3D5AFE] hover:bg-[#3D5AFE] hover:text-white disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap cursor-pointer"
               >
                 <RefreshCw className="w-3.5 h-3.5" strokeWidth={2.25} />
                 <span>Replace</span>
@@ -233,7 +235,7 @@ export function VideoSourceCard({
                   onSourceTypeChange('link');
                 }}
                 aria-label="Remove local video file"
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-white text-[#FF1744] border-2 border-[#FF1744] hover:bg-[#FF1744] hover:text-white disabled:opacity-50 transition-colors whitespace-nowrap cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-white text-[#FF1744] border-2 border-[#FF1744] hover:bg-[#FF1744] hover:text-white disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap cursor-pointer"
               >
                 <Trash2 className="w-3.5 h-3.5" strokeWidth={2.25} />
                 <span>Remove</span>
@@ -262,7 +264,7 @@ export function VideoSourceCard({
               setIsDragging(false);
               handleFiles(e.dataTransfer.files);
             }}
-            className={`w-full rounded-xl border-2 border-dashed px-4 py-3 flex items-center justify-center gap-2.5 text-xs font-extrabold transition-colors cursor-pointer disabled:opacity-50 ${
+            className={`w-full rounded-xl border-2 border-dashed px-4 py-3 flex items-center justify-center gap-2.5 text-xs font-extrabold transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
               isDragging
                 ? 'border-[#3D5AFE] bg-[#DCE4FF] text-[#1E3A8A]'
                 : 'border-[#CBD5E1] bg-[#F4F6F9] text-[#334155] hover:border-[#3D5AFE] hover:bg-[#EEF2FF] hover:text-[#3D5AFE]'

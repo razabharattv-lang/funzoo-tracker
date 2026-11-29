@@ -242,33 +242,53 @@ export interface SingleClipAiResult {
 
 export interface RunQuotaStats {
   llmCallsMade: number;
+  nvidiaCallsMade: number;
+  geminiTextCallsMade: number;
   ttsCallsMade: number;
   quotaExhausted: boolean;
+  geminiQuotaExhausted: boolean;
+  nvidiaQuotaExhausted: boolean;
   quotaReason: string | null;
 }
 
 let runQuotaState: RunQuotaStats = {
   llmCallsMade: 0,
+  nvidiaCallsMade: 0,
+  geminiTextCallsMade: 0,
   ttsCallsMade: 0,
   quotaExhausted: false,
+  geminiQuotaExhausted: false,
+  nvidiaQuotaExhausted: false,
   quotaReason: null,
 };
 
 export function resetRunQuotaGuard(): void {
   runQuotaState = {
     llmCallsMade: 0,
+    nvidiaCallsMade: 0,
+    geminiTextCallsMade: 0,
     ttsCallsMade: 0,
     quotaExhausted: false,
+    geminiQuotaExhausted: false,
+    nvidiaQuotaExhausted: false,
     quotaReason: null,
   };
 }
 
 export function isRunQuotaExhausted(): boolean {
-  return runQuotaState.quotaExhausted;
+  return runQuotaState.geminiQuotaExhausted || runQuotaState.quotaExhausted;
 }
 
-export function markRunQuotaExhausted(reason = 'Daily API quota reached (HTTP 429)'): void {
-  runQuotaState.quotaExhausted = true;
+export function markRunQuotaExhausted(
+  reason = 'Daily API quota reached (HTTP 429)',
+  provider: 'gemini' | 'nvidia' = 'gemini'
+): void {
+  if (provider === 'nvidia') {
+    runQuotaState.nvidiaQuotaExhausted = true;
+  } else {
+    runQuotaState.geminiQuotaExhausted = true;
+    runQuotaState.quotaExhausted = true;
+  }
   if (!runQuotaState.quotaReason) {
     runQuotaState.quotaReason = reason;
   }
@@ -300,6 +320,36 @@ function fetchWithBoundedTimeout(
 }
 
 /**
+ * Prevents mid-run connection drops by retrying ONCE (after 650ms) strictly on transient
+ * network drops or upstream 502/503/504 errors — NEVER retries HTTP 429 quota, 4xx, or aborts.
+ */
+async function fetchWithTransientRetry(
+  url: string,
+  init: RequestInit,
+  timeoutMs = 28000
+): Promise<Response> {
+  try {
+    const first = await fetchWithBoundedTimeout(url, init, timeoutMs);
+    if (
+      (first.status === 502 || first.status === 503 || first.status === 504) &&
+      !init.signal?.aborted
+    ) {
+      await new Promise((r) => globalThis.setTimeout(r, 650));
+      if (init.signal?.aborted) return first;
+      return fetchWithBoundedTimeout(url, init, timeoutMs);
+    }
+    return first;
+  } catch (err) {
+    if (init.signal?.aborted || (err as Error)?.name === 'AbortError') {
+      throw err;
+    }
+    await new Promise((r) => globalThis.setTimeout(r, 650));
+    if (init.signal?.aborted) throw err;
+    return fetchWithBoundedTimeout(url, init, timeoutMs);
+  }
+}
+
+/**
  * STRICT 1-CALL-PER-RUN QUOTA GUARDRAIL:
  * Makes at most ONE external LLM/Vision API request per pipeline run with a 25s timeout.
  * Never retries HTTP 429, never loops across multiple models, and never cascades across
@@ -313,29 +363,6 @@ export async function runSingleClipAiRequest(params: {
   signal?: AbortSignal;
 }): Promise<SingleClipAiResult | null> {
   const { preference, systemPrompt, userPrompt, imageBase64Jpeg, signal } = params;
-
-  if (runQuotaState.quotaExhausted) {
-    return {
-      rawText: '',
-      modelUsed: preference,
-      provider: 'none',
-      quotaExhausted: true,
-      callsMade: runQuotaState.llmCallsMade,
-      errorReason:
-        runQuotaState.quotaReason ??
-        'Daily API quota reached earlier in this run — skipped to protect quota',
-    };
-  }
-
-  if (runQuotaState.llmCallsMade >= 1) {
-    return {
-      rawText: '',
-      modelUsed: preference,
-      provider: 'none',
-      callsMade: runQuotaState.llmCallsMade,
-      errorReason: '1-call-per-run AI budget reached — continuing with local fallback',
-    };
-  }
 
   const health = await probeStudioApiHealth();
   const staticEnv = getBuildRuntimeEnv();
@@ -353,8 +380,29 @@ export async function runSingleClipAiRequest(params: {
     }
   }
 
-  // PATH A: Gemini (strictly 1 single call via server `/api/gemini/json` or static key, zero retries)
+  // PATH A: Gemini (strictly 1 single call per run via server `/api/gemini/json` or static key, never retries 429)
   if (targetModel === 'gemini-3.8-flash') {
+    if (runQuotaState.geminiQuotaExhausted) {
+      return {
+        rawText: '',
+        modelUsed: 'gemini-4-hydrogen',
+        provider: 'gemini',
+        quotaExhausted: true,
+        callsMade: runQuotaState.geminiTextCallsMade,
+        errorReason:
+          runQuotaState.quotaReason ??
+          'Gemini daily quota reached earlier in this run — skipped to protect quota',
+      };
+    }
+    if (runQuotaState.geminiTextCallsMade >= 1) {
+      return {
+        rawText: '',
+        modelUsed: 'gemini-4-hydrogen',
+        provider: 'gemini',
+        callsMade: runQuotaState.geminiTextCallsMade,
+        errorReason: '1-call-per-run Gemini text budget reached — continuing with local fallback',
+      };
+    }
     if (!health.geminiConfigured) {
       return {
         rawText: '',
@@ -366,6 +414,7 @@ export async function runSingleClipAiRequest(params: {
       };
     }
 
+    runQuotaState.geminiTextCallsMade += 1;
     runQuotaState.llmCallsMade += 1;
 
     if (!health.backendAvailable && staticEnv.geminiApiKey) {
@@ -378,7 +427,7 @@ export async function runSingleClipAiRequest(params: {
           });
         }
 
-        const resp = await fetchWithBoundedTimeout(
+        const resp = await fetchWithTransientRetry(
           `https://generativelanguage.googleapis.com/v1beta/models/${staticModelId}:generateContent?key=${encodeURIComponent(
             staticEnv.geminiApiKey
           )}`,
@@ -394,7 +443,7 @@ export async function runSingleClipAiRequest(params: {
               },
             }),
           },
-          25000
+          28000
         );
 
         if (!resp.ok) {
@@ -444,7 +493,7 @@ export async function runSingleClipAiRequest(params: {
     }
 
     try {
-      const resp = await fetchWithBoundedTimeout(
+      const resp = await fetchWithTransientRetry(
         '/api/gemini/json',
         {
           method: 'POST',
@@ -456,7 +505,7 @@ export async function runSingleClipAiRequest(params: {
             imageBase64Jpeg,
           }),
         },
-        25000
+        28000
       );
 
       if (!resp.ok) {
@@ -507,11 +556,32 @@ export async function runSingleClipAiRequest(params: {
     }
   }
 
-  // PATH B: Configured NVIDIA NIM model (strictly 1 single call, 25s timeout, zero retries)
+  // PATH B: Configured NVIDIA NIM model (strictly 1 single call per run, never consumes Gemini quota)
+  if (runQuotaState.nvidiaQuotaExhausted) {
+    return {
+      rawText: '',
+      modelUsed: targetModel,
+      provider: 'nvidia',
+      quotaExhausted: true,
+      callsMade: runQuotaState.nvidiaCallsMade,
+      errorReason: 'NVIDIA NIM rate limit reached earlier in this run',
+    };
+  }
+  if (runQuotaState.nvidiaCallsMade >= 1) {
+    return {
+      rawText: '',
+      modelUsed: targetModel,
+      provider: 'nvidia',
+      callsMade: runQuotaState.nvidiaCallsMade,
+      errorReason: '1-call-per-run NVIDIA budget reached — continuing locally',
+    };
+  }
+
   if (health.backendAvailable && !health.nvidiaStaticKeyOnly) {
+    runQuotaState.nvidiaCallsMade += 1;
     runQuotaState.llmCallsMade += 1;
     try {
-      const resp = await fetchWithBoundedTimeout(
+      const resp = await fetchWithTransientRetry(
         '/api/nvidia/chat',
         {
           method: 'POST',
@@ -524,14 +594,14 @@ export async function runSingleClipAiRequest(params: {
             imageBase64Jpeg,
           }),
         },
-        25000
+        28000
       );
 
       if (!resp.ok) {
         const errText = await resp.text().catch(() => '');
         const quota = isQuotaOrRateLimitStatus(resp.status, errText);
         if (quota) {
-          markRunQuotaExhausted('NVIDIA NIM 429 quota limit');
+          markRunQuotaExhausted('NVIDIA NIM 429 quota limit', 'nvidia');
         }
         return {
           rawText: '',
@@ -539,12 +609,12 @@ export async function runSingleClipAiRequest(params: {
           provider: 'nvidia',
           quotaExhausted: quota,
           keyMissing: resp.status === 503,
-          callsMade: runQuotaState.llmCallsMade,
+          callsMade: runQuotaState.nvidiaCallsMade,
           errorReason:
             resp.status === 503
               ? 'NVIDIA_API_KEY missing on server'
               : quota
-              ? 'NVIDIA NIM 429 quota limit (stopped further API calls)'
+              ? 'NVIDIA NIM 429 quota limit (stopped further NVIDIA calls)'
               : `NVIDIA NIM HTTP ${resp.status}`,
         };
       }
@@ -557,7 +627,7 @@ export async function runSingleClipAiRequest(params: {
         rawText: data.parsed ? JSON.stringify(data.parsed) : '',
         modelUsed: data.modelUsed ?? targetModel,
         provider: 'nvidia',
-        callsMade: runQuotaState.llmCallsMade,
+        callsMade: runQuotaState.nvidiaCallsMade,
       };
     } catch (err) {
       if (signal?.aborted && (err as Error).name === 'AbortError') throw err;
@@ -566,7 +636,7 @@ export async function runSingleClipAiRequest(params: {
         rawText: '',
         modelUsed: targetModel,
         provider: 'nvidia',
-        callsMade: runQuotaState.llmCallsMade,
+        callsMade: runQuotaState.nvidiaCallsMade,
         errorReason: timedOut
           ? 'NVIDIA NIM request timed out (25s)'
           : 'NVIDIA NIM proxy unreachable',
@@ -586,6 +656,7 @@ export async function runSingleClipAiRequest(params: {
     };
   }
 
+  runQuotaState.nvidiaCallsMade += 1;
   runQuotaState.llmCallsMade += 1;
   const isVisionModel =
     targetModel === 'nvidia/nemotron-3.5-super-vl-120b-a12b' ||
@@ -603,7 +674,7 @@ export async function runSingleClipAiRequest(params: {
       : userPrompt;
 
   try {
-    const resp = await fetchWithBoundedTimeout(
+    const resp = await fetchWithTransientRetry(
       'https://integrate.api.nvidia.com/v1/chat/completions',
       {
         method: 'POST',
@@ -623,23 +694,23 @@ export async function runSingleClipAiRequest(params: {
           response_format: { type: 'json_object' },
         }),
       },
-      25000
+      28000
     );
 
     if (!resp.ok) {
       const errText = await resp.text().catch(() => '');
       const quota = isQuotaOrRateLimitStatus(resp.status, errText);
       if (quota) {
-        markRunQuotaExhausted('NVIDIA NIM 429 quota limit');
+        markRunQuotaExhausted('NVIDIA NIM 429 quota limit', 'nvidia');
       }
       return {
         rawText: '',
         modelUsed: targetModel,
         provider: 'nvidia',
         quotaExhausted: quota,
-        callsMade: runQuotaState.llmCallsMade,
+        callsMade: runQuotaState.nvidiaCallsMade,
         errorReason: quota
-          ? 'NVIDIA NIM 429 quota limit (stopped further API calls)'
+          ? 'NVIDIA NIM 429 quota limit (stopped further NVIDIA calls)'
           : `NVIDIA NIM HTTP ${resp.status}`,
       };
     }
@@ -683,12 +754,16 @@ export async function fetchYouTubeTrendsFromApi(
 
   if (health.backendAvailable) {
     try {
-      const resp = await fetch('/api/youtube/trends', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal,
-        body: JSON.stringify({ queries: [cleanQ] }),
-      });
+      const resp = await fetchWithTransientRetry(
+        '/api/youtube/trends',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal,
+          body: JSON.stringify({ queries: [cleanQ] }),
+        },
+        15000
+      );
       if (!resp.ok) return { items: [], connected: false };
       const data = (await resp.json()) as {
         trends?: YouTubeTrendVideo[];
@@ -716,7 +791,7 @@ export async function fetchYouTubeTrendsFromApi(
     searchUrl.searchParams.set('q', cleanQ);
     searchUrl.searchParams.set('key', staticEnv.youtubeApiKey);
 
-    const sResp = await fetch(searchUrl.toString(), { signal });
+    const sResp = await fetchWithTransientRetry(searchUrl.toString(), { signal }, 15000);
     if (!sResp.ok) return { items: [], connected: false };
     const sJson = (await sResp.json()) as {
       items?: {

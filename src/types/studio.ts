@@ -17,11 +17,11 @@ export type AiEnginePreference =
   | 'z-ai/glm-5-3-flash';
 
 export type PipelineStepId =
-  | 'step_1_fetch_clip'
-  | 'step_2_clean_grade'
-  | 'step_3_translate_seo'
-  | 'step_4_voiceover'
-  | 'step_5_mux_output';
+  | 'stage_1_base_video'
+  | 'stage_2_script_translate'
+  | 'stage_3_voiceover_sfx'
+  | 'stage_4_grade_captions'
+  | 'stage_5_final_output';
 
 export type OfflineModelId =
   | 'scene_logo_scanner'
@@ -84,6 +84,8 @@ export interface LocalSceneScanResult {
 export interface StudioControlsState {
   sourceType: SourceType;
   videoUrl: string;
+  enableTranslate: boolean;
+  enableVoiceover: boolean;
   language: OutputLanguage;
   voiceGender: VoiceGender;
   aiEngine: AiEnginePreference;
@@ -150,6 +152,19 @@ export interface ViralSegment {
   pacingBeats?: PacingBeat[];
 }
 
+export interface AdaptiveGradeProfile {
+  meanLuma: number;
+  contrastStd: number;
+  detailEnergy: number;
+  shadowLift: number;
+  exposureShift: number;
+  contrastGain: number;
+  saturationGain: number;
+  sharpnessGain: number;
+  denoiseStrength: number;
+  vignetteStrength: number;
+}
+
 export interface PreparedVisualClip {
   clipIndex: number;
   totalClips: number;
@@ -173,6 +188,7 @@ export interface PreparedVisualClip {
   visualSummary?: ClipVisualSummary;
   sceneCutTimestampsSec?: number[];
   pacingBeats?: PacingBeat[];
+  gradeProfile?: AdaptiveGradeProfile;
 }
 
 export interface YouTubeTrendVideo {

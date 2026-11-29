@@ -27,6 +27,31 @@ export interface SynthesizedVoiceResult {
   wordTimings: AlignedWordTiming[];
 }
 
+interface CachedGeminiTtsEntry {
+  audioBuffer: AudioBuffer;
+  voiceEngine: string;
+}
+
+const MAX_LIVE_TTS_CACHE_ENTRIES = 6;
+const liveGeminiTtsCache = new Map<string, CachedGeminiTtsEntry>();
+
+function buildTtsCacheKey(
+  cleanScript: string,
+  language: OutputLanguage,
+  voiceGender: VoiceGender,
+  targetDurationSec: number
+): string {
+  return `${language}|${voiceGender}|${targetDurationSec.toFixed(1)}|${cleanScript}`;
+}
+
+function storeLiveTtsCache(key: string, entry: CachedGeminiTtsEntry): void {
+  if (liveGeminiTtsCache.size >= MAX_LIVE_TTS_CACHE_ENTRIES) {
+    const oldestKey = liveGeminiTtsCache.keys().next().value;
+    if (oldestKey !== undefined) liveGeminiTtsCache.delete(oldestKey);
+  }
+  liveGeminiTtsCache.set(key, entry);
+}
+
 function decodeBase64ToBytes(base64: string): Uint8Array {
   const clean = base64.replace(/\s+/g, '');
   const binary = atob(clean);
@@ -299,14 +324,15 @@ function tightenDeadAirPauses(
 async function masterAndFitVoiceover(params: {
   rawBuffer: AudioBuffer;
   targetDurationSec: number;
+  language: OutputLanguage;
   voiceGender: VoiceGender;
   beats: ScriptBeat[];
   pacingBeats?: PacingBeat[];
 }): Promise<AudioBuffer> {
-  const { rawBuffer, targetDurationSec, voiceGender, beats, pacingBeats } = params;
+  const { rawBuffer, targetDurationSec, language, voiceGender, beats, pacingBeats } = params;
   const outSampleRate = 48000;
   const safeTargetDur = Math.max(1.5, targetDurationSec);
-  const speechBudgetSec = Math.max(1.2, safeTargetDur - 0.28);
+  const speechBudgetSec = Math.max(1.2, safeTargetDur - 0.24);
 
   const rawCh = rawBuffer.getChannelData(0);
   let firstActive = 0;
@@ -330,16 +356,18 @@ async function masterAndFitVoiceover(params: {
   const trimmedLen = Math.max(1, tightenedSamples.length);
   const trimmedDurSec = trimmedLen / rawBuffer.sampleRate;
 
-  // Keep brisk, punchy creator pacing (~1.12x–1.22x normally) synced cleanly to any clip duration
-  // (short OR 1-2+ minute explainers): gently speeds up to 1.32x only if needed to prevent cutting
-  // off the closing payoff, and eases down to 1.04x on long-form explainers if speech is shorter.
+  // Adaptive playback pacing: preserve natural speaking rhythm (0.96x–1.10x) when narration fits cleanly,
+  // and gently accelerate up to 1.28x only if needed so closing words never clip before the clip ends.
   const fitRate = trimmedDurSec / speechBudgetSec;
-  const minRate = safeTargetDur > 45 && fitRate < 1.12 ? 1.04 : 1.12;
-  const maxRate = fitRate > 1.22 ? Math.min(1.32, fitRate) : 1.22;
+  const naturalBaseline = language === 'hi' ? 1.03 : 1.05;
+  const minRate = safeTargetDur > 45 ? 0.96 : 0.98;
+  const maxRate = 1.28;
   const desiredRate =
-    safeTargetDur > 45 && fitRate < 1.14
-      ? Math.max(minRate, fitRate)
-      : Math.max(1.15, fitRate);
+    fitRate > 1.02
+      ? Math.min(maxRate, fitRate * 1.015)
+      : fitRate < 0.78
+      ? Math.max(minRate, naturalBaseline - 0.04)
+      : naturalBaseline;
   const playbackRate = Math.max(minRate, Math.min(maxRate, desiredRate));
 
   // Lock mastered buffer length strictly to the edited clip duration (exact 1:1 visual sync)
@@ -444,7 +472,8 @@ function createAudibleFallbackTrack(
   targetDurationSec: number,
   beats: ScriptBeat[],
   voiceGender: VoiceGender,
-  pacingBeats?: PacingBeat[]
+  pacingBeats?: PacingBeat[],
+  language: OutputLanguage = 'en'
 ): AudioBuffer {
   const sampleRate = 48000;
   const safeTargetDur = Math.max(1.5, targetDurationSec);
@@ -456,7 +485,8 @@ function createAudibleFallbackTrack(
   });
   const ch = buf.getChannelData(0);
 
-  const rootHz = voiceGender === 'female' ? 146.83 : 110.0; // D3 / A2 warm cinema root
+  const baseRoot = voiceGender === 'female' ? 146.83 : 110.0; // D3 / A2 warm cinema root
+  const rootHz = language === 'hi' ? baseRoot * 0.944 : baseRoot; // Subtle warm tuning shift
   const fifthHz = rootHz * 1.498;
   const fadeSamples = Math.min(Math.floor(sampleRate * 0.14), Math.floor(totalSamples / 4));
   const beatStarts =
@@ -518,6 +548,31 @@ function fetchWithTimeout(
   });
 }
 
+async function fetchTtsWithTransientRetry(
+  url: string,
+  init: RequestInit,
+  timeoutMs = 45000
+): Promise<Response> {
+  try {
+    const resp = await fetchWithTimeout(url, init, timeoutMs);
+    if (
+      (resp.status === 502 || resp.status === 503 || resp.status === 504) &&
+      !init.signal?.aborted
+    ) {
+      await new Promise((r) => globalThis.setTimeout(r, 700));
+      if (!init.signal?.aborted) {
+        return fetchWithTimeout(url, init, timeoutMs);
+      }
+    }
+    return resp;
+  } catch (err) {
+    if (init.signal?.aborted) throw err;
+    await new Promise((r) => globalThis.setTimeout(r, 700));
+    if (init.signal?.aborted) throw err;
+    return fetchWithTimeout(url, init, timeoutMs);
+  }
+}
+
 function verifyAudiblePcmSamples(
   samples: Float32Array,
   durationSec: number
@@ -549,7 +604,8 @@ export function createGuaranteedFallbackVoice(params: {
     alignedDurSec,
     params.beats,
     params.voiceGender,
-    params.pacingBeats
+    params.pacingBeats,
+    params.language
   );
   const pcmSamples = new Float32Array(audioBuffer.getChannelData(0));
   const wordTimings = alignCaptionsOffline({
@@ -600,6 +656,37 @@ export async function synthesizeCommandingVoiceover(params: {
   } = params;
 
   const voiceName = voiceGender === 'female' ? 'Kore' : 'Fenrir';
+  const cleanScript = scriptText.replace(/\s+/g, ' ').trim();
+  const ttsCacheKey = buildTtsCacheKey(
+    cleanScript,
+    language,
+    voiceGender,
+    targetDurationSec
+  );
+  const cachedTts = liveGeminiTtsCache.get(ttsCacheKey);
+  if (cachedTts) {
+    onStatus?.('Reusing verified Gemini voiceover for unchanged script (0 extra TTS calls)...');
+    const pcmSamples = new Float32Array(cachedTts.audioBuffer.getChannelData(0));
+    const alignedDurSec = Math.max(1.5, cachedTts.audioBuffer.duration || targetDurationSec);
+    verifyAudiblePcmSamples(pcmSamples, alignedDurSec);
+    const wordTimings = alignCaptionsOffline({
+      audioBuffer: cachedTts.audioBuffer,
+      scriptText,
+      beats,
+      language,
+      targetDurationSec: alignedDurSec,
+    });
+    return {
+      audioBuffer: cachedTts.audioBuffer,
+      pcmSamples,
+      sampleRate: cachedTts.audioBuffer.sampleRate,
+      durationSec: Number(alignedDurSec.toFixed(2)),
+      voiceEngine: cachedTts.voiceEngine,
+      voiceSource: 'Gemini-TTS',
+      wordTimings,
+    };
+  }
+
   const health = await probeStudioApiHealth();
   const staticEnv = getBuildRuntimeEnv();
 
@@ -610,31 +697,30 @@ export async function synthesizeCommandingVoiceover(params: {
   const styleDesc =
     language === 'hi'
       ? voiceGender === 'female'
-        ? 'Bold, confident, fast-paced, emotional, suspenseful adult female Hindi viral Shorts & Reels creator (age 30-42). Rich authoritative alto; attack the first 2 seconds with urgent curiosity, keep brisk energetic momentum with sharp dramatic shifts on every twist and payoff. Never slow, dull, flat, robotic, or childish.'
-        : 'Bold, confident, fast-paced, emotional, suspenseful adult male Hindi viral Shorts & Reels creator (age 32-44). Deep commanding baritone; hit the opening 2 seconds with urgent suspense, drive brisk punchy momentum with dramatic vocal inflection on every twist and reveal. Never slow, dull, flat, robotic, or childish.'
+        ? 'Warm, expressive, natural human-sounding adult female Hindi storyteller (age 30-40). Authentic conversational breathing, clear diction, confident suspenseful cadence that hooks immediately in 0-3s and shifts emotion smoothly on twists and reveals. Never flat, monotone, robotic, or childish.'
+        : 'Warm, expressive, natural human-sounding adult male Hindi storyteller (age 32-42). Deep resonant baritone with authentic breathing, clear diction, confident suspenseful pacing that hooks hard in 0-3s and builds genuine drama into the payoff. Never flat, monotone, robotic, or childish.'
       : voiceGender === 'female'
-      ? 'Bold, confident, fast-paced, emotional, suspenseful adult American female viral Shorts & Reels creator (age 30-42). Rich resonant alto; hook hard in the first 2 seconds with urgent curiosity, keep crisp brisk momentum and dramatic intensity through every twist and payoff. Never slow, dull, flat, robotic, or childish.'
-      : 'Bold, confident, fast-paced, emotional, suspenseful adult American male viral Shorts & Reels creator (age 32-44). Deep authoritative baritone; slam the opening 2 seconds with urgent suspense, keep brisk punchy pacing with emotional vocal dynamics on every twist and reveal. Never slow, dull, flat, robotic, or childish.';
+      ? 'Warm, expressive, natural human-sounding adult American female storyteller (age 30-40). Rich clear alto with authentic conversational breathing, confident suspenseful pacing that grabs attention in 0-3s and rises naturally through every twist and payoff. Never flat, monotone, robotic, or childish.'
+      : 'Warm, expressive, natural human-sounding adult American male storyteller (age 32-42). Deep clear baritone with authentic conversational breathing, confident suspenseful pacing that hooks immediately in 0-3s and delivers genuine emotional emphasis on twists and reveals. Never flat, monotone, robotic, or childish.';
 
   const quotaAlreadyTripped = isRunQuotaExhausted();
 
   if (health.geminiConfigured && !quotaAlreadyTripped) {
     const voiceLabel = voiceGender === 'female' ? 'Female (Kore)' : 'Male (Fenrir)';
-    const cleanScript = scriptText.replace(/\s+/g, ' ').trim();
     let lastFailReason = '';
 
-    // Strictly 1 single Gemini TTS call per clip (never loops chapters or retries 429)
+    // Strictly 1 single Gemini TTS call per clip (transient 5xx retry only, never retries 429)
     try {
       if (signal?.aborted) {
         throw new DOMException('TTS cancelled', 'AbortError');
       }
       onStatus?.(
-        `Synthesizing natural ${voiceLabel} voiceover via Gemini 3.8 Flash TTS (1 single call)...`
+        `Synthesizing natural ${voiceLabel} voiceover via Gemini 3.8 Flash TTS...`
       );
       recordRunTtsCall();
 
       if (health.backendAvailable) {
-        const resp = await fetchWithTimeout(
+        const resp = await fetchTtsWithTransientRetry(
           '/api/gemini/tts',
           {
             method: 'POST',
@@ -674,42 +760,46 @@ export async function synthesizeCommandingVoiceover(params: {
             : `Studio Cinema Audio (Gemini TTS HTTP ${resp.status})`;
         }
       } else if (staticEnv.geminiApiKey) {
-        const staticTtsModel = 'gemini-3.8-flash-tts';
-        const resp = await fetchWithTimeout(
-          `https://generativelanguage.googleapis.com/v1beta/models/${staticTtsModel}:generateContent?key=${encodeURIComponent(
-            staticEnv.geminiApiKey
-          )}`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            signal,
-            body: JSON.stringify({
-              contents: [
-                {
-                  role: 'user',
-                  parts: [
-                    {
-                      text: `Speak fast, bold, confident, emotional, and suspenseful like a top viral ${
-                        language === 'hi' ? 'Hindi' : 'American English'
-                      } adult ${
-                        voiceGender === 'female' ? 'female' : 'male'
-                      } creator (brisk energetic tempo, never slow or flat): ${cleanScript}`,
+        const callStaticTts = async (modelId: string) =>
+          fetchTtsWithTransientRetry(
+            `https://generativelanguage.googleapis.com/v1beta/models/${modelId}:generateContent?key=${encodeURIComponent(
+              staticEnv.geminiApiKey
+            )}`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              signal,
+              body: JSON.stringify({
+                contents: [
+                  {
+                    role: 'user',
+                    parts: [
+                      {
+                        text: cleanScript,
+                        speechMetadata: { style: styleDesc },
+                      },
+                    ],
+                  },
+                ],
+                generationConfig: {
+                  responseModalities: ['AUDIO'],
+                  speechConfig: {
+                    voiceConfig: {
+                      prebuiltVoiceConfig: { voiceName },
                     },
-                  ],
-                },
-              ],
-              generationConfig: {
-                responseModalities: ['AUDIO'],
-                speechConfig: {
-                  voiceConfig: {
-                    prebuiltVoiceConfig: { voiceName },
                   },
                 },
-              },
-            }),
-          },
-          45000
-        );
+              }),
+            },
+            45000
+          );
+
+        let usedStaticModel = 'gemini-3.8-flash-tts';
+        let resp = await callStaticTts(usedStaticModel);
+        if (resp.status === 404 && !signal?.aborted) {
+          usedStaticModel = 'gemini-3.8-flash-lite-tts';
+          resp = await callStaticTts(usedStaticModel);
+        }
 
         if (resp.ok) {
           const data = (await resp.json()) as {
@@ -727,7 +817,7 @@ export async function synthesizeCommandingVoiceover(params: {
               audioBase64: audioPart.inlineData.data,
               mimeType: audioPart.inlineData.mimeType || 'audio/wav',
             });
-            voiceEngine = `${staticTtsModel} (${voiceName}) + Studio EQ`;
+            voiceEngine = `${usedStaticModel} (${voiceName}) + Studio EQ`;
             voiceSource = 'Gemini-TTS';
           }
         } else {
@@ -765,12 +855,19 @@ export async function synthesizeCommandingVoiceover(params: {
       masteredBuffer = await masterAndFitVoiceover({
         rawBuffer,
         targetDurationSec,
+        language,
         voiceGender,
         beats,
         pacingBeats,
       });
     } catch {
       masteredBuffer = rawBuffer;
+    }
+    if (masteredBuffer && voiceSource === 'Gemini-TTS') {
+      storeLiveTtsCache(ttsCacheKey, {
+        audioBuffer: masteredBuffer,
+        voiceEngine,
+      });
     }
   }
 
@@ -786,7 +883,8 @@ export async function synthesizeCommandingVoiceover(params: {
       targetDurationSec,
       beats,
       voiceGender,
-      pacingBeats
+      pacingBeats,
+      language
     );
   }
 

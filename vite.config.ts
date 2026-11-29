@@ -18,8 +18,9 @@ export default defineConfig(({ mode }) => {
       env[viteKey],
       isGithubPages || allowRawOutsidePages ? process.env[rawKey] : '',
       isGithubPages || allowRawOutsidePages ? env[rawKey] : ''
-    );
+    ).trim();
 
+  // Wire ONLY client-safe build keys; private secrets (GH_PAT, CLOUDINARY_API_KEY, CLOUDINARY_API_SECRET) are never injected
   const geminiStaticKey = readSafeKey('VITE_GEMINI_API_KEY', 'GEMINI_API_KEY');
   const youtubeStaticKey = readSafeKey('VITE_YOUTUBE_API_KEY', 'YOUTUBE_API_KEY');
   const nvidiaStaticKey = readSafeKey('VITE_NVIDIA_API_KEY', 'NVIDIA_API_KEY');

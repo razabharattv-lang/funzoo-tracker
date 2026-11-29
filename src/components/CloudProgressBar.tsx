@@ -23,19 +23,19 @@ interface CloudProgressBarProps {
 }
 
 const STEPS: { id: PipelineStepId; num: string; label: string }[] = [
-  { id: 'step_1_fetch_clip', num: '1', label: 'Fetch' },
-  { id: 'step_2_clean_grade', num: '2', label: 'Clean' },
-  { id: 'step_3_translate_seo', num: '3', label: 'Translate' },
-  { id: 'step_4_voiceover', num: '4', label: 'Voice' },
-  { id: 'step_5_mux_output', num: '5', label: 'Output' },
+  { id: 'stage_1_base_video', num: '1', label: 'Base Video' },
+  { id: 'stage_2_script_translate', num: '2', label: 'Script & Translate' },
+  { id: 'stage_3_voiceover_sfx', num: '3', label: 'Voice & SFX' },
+  { id: 'stage_4_grade_captions', num: '4', label: 'Grade & Captions' },
+  { id: 'stage_5_final_output', num: '5', label: 'Final Output' },
 ];
 
 const STEP_SHORT_NAME: Record<PipelineStepId, string> = {
-  step_1_fetch_clip: 'S1',
-  step_2_clean_grade: 'S2',
-  step_3_translate_seo: 'S3',
-  step_4_voiceover: 'S4',
-  step_5_mux_output: 'S5',
+  stage_1_base_video: 'S1',
+  stage_2_script_translate: 'S2',
+  stage_3_voiceover_sfx: 'S3',
+  stage_4_grade_captions: 'S4',
+  stage_5_final_output: 'S5',
 };
 
 function pillStyle(value: string): string {
@@ -61,15 +61,6 @@ export function CloudProgressBar({
   const hasDiagnostics =
     diag.sourceDurationSec !== null || diag.stepLogs.length > 0;
   const showDiagBody = diagExpanded || progress.status === 'error';
-
-  const statusColor =
-    progress.status === 'error'
-      ? 'text-[#FF1744]'
-      : progress.status === 'completed'
-      ? 'text-[#00C853]'
-      : progress.status === 'running'
-      ? 'text-[#3D5AFE]'
-      : 'text-[#64748B]';
 
   const barFill =
     progress.status === 'error'
@@ -109,16 +100,9 @@ export function CloudProgressBar({
           <span className="w-8 h-8 rounded-lg bg-[#FF1744] text-white flex items-center justify-center shrink-0">
             <Sparkles className="w-4 h-4" strokeWidth={2.5} />
           </span>
-          <div>
-            <h2 className="text-base font-extrabold text-[#0F172A]">
-              5-Step Pipeline
-            </h2>
-            {progress.status !== 'idle' && progress.statusDetail && (
-              <p className={`text-xs font-bold ${statusColor}`}>
-                {progress.statusDetail}
-              </p>
-            )}
-          </div>
+          <h2 className="text-base font-extrabold text-[#0F172A]">
+            5-Step Pipeline
+          </h2>
         </div>
 
         <div className="flex items-center gap-2 shrink-0">

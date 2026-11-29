@@ -51,27 +51,56 @@ function normalizeNonOverlappingChunks(
   chunks: CaptionChunk[],
   totalDurationSec: number
 ): CaptionChunk[] {
-  // Keep closing 0.42s clear so captions never collide with the punchy outro finish
-  const maxDur = Math.max(0.5, totalDurationSec > 2.2 ? totalDurationSec - 0.42 : totalDurationSec);
+  // Keep closing margin clear so captions finish cleanly inside the clip
+  const maxDur = Math.max(0.5, totalDurationSec > 2.2 ? totalDurationSec - 0.32 : totalDurationSec);
   const valid = chunks
     .filter((c) => c.words.length > 0 && Number.isFinite(c.startSec) && Number.isFinite(c.endSec))
     .sort((a, b) => a.startSec - b.startSec);
 
+  const gapSec = 0.03;
   const normalized: CaptionChunk[] = [];
   for (let i = 0; i < valid.length; i++) {
-    const prevEnd = normalized.length > 0 ? normalized[normalized.length - 1].endSec + 0.025 : 0;
+    const prevEnd = normalized.length > 0 ? normalized[normalized.length - 1].endSec + gapSec : 0;
+    if (prevEnd >= maxDur - 0.06) break;
+
     const startSec = Math.max(prevEnd, Math.min(maxDur - 0.08, valid[i].startSec));
     const nextRawStart = i + 1 < valid.length ? valid[i + 1].startSec : maxDur;
     const rawEnd = Math.max(startSec + 0.08, Math.min(maxDur, valid[i].endSec));
     const endSec =
       i + 1 < valid.length
-        ? Math.max(startSec + 0.06, Math.min(rawEnd, Math.max(startSec + 0.06, nextRawStart - 0.025)))
+        ? Math.max(startSec + 0.06, Math.min(rawEnd, Math.max(startSec + 0.06, nextRawStart - gapSec)))
         : Math.min(maxDur, rawEnd);
+
+    const safeStart = Number(startSec.toFixed(3));
+    const safeEnd = Number(Math.max(safeStart + 0.06, endSec).toFixed(3));
+
+    // Clamp inner wordTimings monotonically inside [safeStart, safeEnd] so only ONE word highlights at a time
+    let boundedTimings: AlignedWordTiming[] | undefined;
+    if (valid[i].wordTimings && valid[i].wordTimings!.length === valid[i].words.length) {
+      const rawWt = valid[i].wordTimings!;
+      const span = safeEnd - safeStart;
+      const step = span / Math.max(1, rawWt.length);
+      let cursor = safeStart;
+      boundedTimings = rawWt.map((wt, idx) => {
+        const wStart = idx === 0 ? safeStart : Math.max(cursor, Math.min(safeEnd - 0.02, wt.startSec));
+        const wEnd =
+          idx === rawWt.length - 1
+            ? safeEnd
+            : Math.max(wStart + 0.02, Math.min(safeEnd - 0.02, wt.endSec || safeStart + (idx + 1) * step));
+        cursor = wEnd;
+        return {
+          ...wt,
+          startSec: Number(wStart.toFixed(3)),
+          endSec: Number(wEnd.toFixed(3)),
+        };
+      });
+    }
 
     normalized.push({
       ...valid[i],
-      startSec: Number(startSec.toFixed(3)),
-      endSec: Number(endSec.toFixed(3)),
+      wordTimings: boundedTimings,
+      startSec: safeStart,
+      endSec: safeEnd,
     });
   }
   return normalized;
@@ -164,6 +193,72 @@ export function buildCaptionChunks(
   );
 }
 
+interface WrappedLineItem {
+  word: string;
+  origIdx: number;
+  width: number;
+}
+
+interface WrappedCaptionLine {
+  items: WrappedLineItem[];
+  totalW: number;
+}
+
+function layoutBalancedCaptionLines(
+  words: string[],
+  widths: number[],
+  spacing: number,
+  maxContentW: number
+): WrappedCaptionLine[] {
+  const measureRange = (start: number, end: number): number => {
+    let w = 0;
+    for (let i = start; i < end; i++) {
+      w += widths[i];
+      if (i > start) w += spacing;
+    }
+    return w;
+  };
+
+  const singleW = measureRange(0, words.length);
+  if (words.length <= 1 || singleW <= maxContentW) {
+    return [
+      {
+        items: words.map((word, origIdx) => ({ word, origIdx, width: widths[origIdx] })),
+        totalW: singleW,
+      },
+    ];
+  }
+
+  // Find the most visually balanced 2-line split (minimizes width difference & keeps both lines inside maxContentW)
+  let bestSplit = 1;
+  let bestScore = Number.POSITIVE_INFINITY;
+  for (let s = 1; s < words.length; s++) {
+    const w1 = measureRange(0, s);
+    const w2 = measureRange(s, words.length);
+    const overflow = Math.max(0, w1 - maxContentW) + Math.max(0, w2 - maxContentW);
+    const imbalance = Math.abs(w1 - w2);
+    const score = overflow * 4 + imbalance;
+    if (score < bestScore) {
+      bestScore = score;
+      bestSplit = s;
+    }
+  }
+
+  const line1Items: WrappedLineItem[] = [];
+  for (let i = 0; i < bestSplit; i++) {
+    line1Items.push({ word: words[i], origIdx: i, width: widths[i] });
+  }
+  const line2Items: WrappedLineItem[] = [];
+  for (let i = bestSplit; i < words.length; i++) {
+    line2Items.push({ word: words[i], origIdx: i, width: widths[i] });
+  }
+
+  return [
+    { items: line1Items, totalW: measureRange(0, bestSplit) },
+    { items: line2Items, totalW: measureRange(bestSplit, words.length) },
+  ];
+}
+
 export function drawCapCutPopCaption(params: {
   ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
   chunks: CaptionChunk[];
@@ -171,9 +266,10 @@ export function drawCapCutPopCaption(params: {
   language: OutputLanguage;
   canvasWidth: number;
   canvasHeight: number;
+  hasBottomMask?: boolean;
 }): void {
-  const { ctx, chunks, timeSec, language, canvasWidth, canvasHeight } = params;
-  // Strictly ONE active caption block per frame (no loose overlap window between adjacent chunks)
+  const { ctx, chunks, timeSec, language, canvasWidth, canvasHeight, hasBottomMask } = params;
+  // Strictly ONE active caption block per frame (no overlap window between adjacent chunks)
   let active: CaptionChunk | undefined;
   for (let i = 0; i < chunks.length; i++) {
     const c = chunks[i];
@@ -185,23 +281,28 @@ export function drawCapCutPopCaption(params: {
   }
   if (!active || active.words.length === 0) return;
 
-  const scaleFactor = canvasWidth / 1080;
+  const refDim = Math.min(canvasWidth, canvasHeight * 0.58);
+  const scaleFactor = refDim / 1080;
   const chunkDur = Math.max(0.08, active.endSec - active.startSec);
   const localT = Math.max(0, timeSec - active.startSec);
   const remainT = Math.max(0, active.endSec - timeSec);
 
-  // Smooth spring-like pop entrance + gentle micro slide-up + clean exit fade (zero harsh snap)
+  // Smooth spring-like pop entrance + gentle micro slide-up + clean exit fade
   const enterDur = Math.min(0.12, chunkDur * 0.4);
   const enterU = Math.min(1, localT / Math.max(0.04, enterDur));
   const easeOutBack = 1 + 1.55 * Math.pow(enterU - 1, 3) + 0.55 * Math.pow(enterU - 1, 2);
   const popScale = 0.88 + 0.12 * easeOutBack;
-  const slideOffsetY = Math.round((1 - Math.min(1, enterU * 1.15)) * 12 * scaleFactor);
+  const slideOffsetY = Math.round((1 - Math.min(1, enterU * 1.15)) * 11 * scaleFactor);
   const enterAlpha = Math.min(1, localT / 0.045);
   const exitAlpha = remainT < 0.045 && chunkDur > 0.16 ? Math.max(0, remainT / 0.045) : 1;
   const captionAlpha = Math.max(0, Math.min(1, enterAlpha * exitAlpha));
   if (captionAlpha <= 0.02) return;
 
-  const fontSize = Math.round((language === 'hi' ? 68 : 76) * scaleFactor);
+  // Dynamic font sizing based on total text length and canvas aspect
+  const charCount = active.words.join(' ').length;
+  const basePx = language === 'hi' ? 66 : 74;
+  const lengthAdjust = charCount <= 9 ? 1.04 : charCount <= 16 ? 0.96 : charCount <= 24 ? 0.88 : 0.8;
+  const fontSize = Math.max(20, Math.round(basePx * lengthAdjust * scaleFactor));
   const fontFamily =
     language === 'hi'
       ? '"Noto Sans Devanagari", "Plus Jakarta Sans", sans-serif'
@@ -215,35 +316,50 @@ export function drawCapCutPopCaption(params: {
   ctx.lineJoin = 'round';
   ctx.miterLimit = 2;
 
-  const spacing = Math.round(28 * scaleFactor);
+  const spacing = Math.round(24 * scaleFactor);
+  const padX = Math.round(32 * scaleFactor);
+  const padY = Math.round(18 * scaleFactor);
+  const lineGap = Math.round(fontSize * 0.22);
+  const maxAllowedBoxW = Math.max(160, Math.round(canvasWidth * 0.84));
+  const maxContentW = Math.max(110, maxAllowedBoxW - padX * 2);
+
   const widths = active.words.map((w) => ctx.measureText(w).width);
-  const totalW =
-    widths.reduce((acc, w) => acc + w, 0) +
-    spacing * Math.max(0, active.words.length - 1);
+  const lines = layoutBalancedCaptionLines(active.words, widths, spacing, maxContentW);
+  const widestLineW = Math.max(...lines.map((l) => l.totalW));
+  const lineHeight = Math.round(fontSize * 1.08);
+  const contentH = lines.length * lineHeight + Math.max(0, lines.length - 1) * lineGap;
 
-  // Strict lower-safe zone (81.5% height): keeps centered subject/face clear and stays above bottom player UI
-  const centerX = canvasWidth / 2;
-  const centerY = Math.round(canvasHeight * 0.815) + slideOffsetY;
-
-  const padX = Math.round(34 * scaleFactor);
-  const padY = Math.round(20 * scaleFactor);
-  const boxW = totalW + padX * 2;
-  const boxH = fontSize + padY * 2;
+  const boxW = widestLineW + padX * 2;
+  const boxH = contentH + padY * 2;
   const boxR = Math.round(24 * scaleFactor);
 
-  const safeHorizontalMargin = Math.round(140 * scaleFactor);
-  const maxAllowedW = Math.max(140, canvasWidth - safeHorizontalMargin);
-  const fitScale = boxW > maxAllowedW ? maxAllowedW / boxW : 1.0;
+  // Final safety guard if an individual long token still exceeds safe horizontal margins
+  const fitScale = boxW > maxAllowedBoxW ? maxAllowedBoxW / boxW : 1.0;
   const finalScale = popScale * fitScale;
+  const scaledBoxH = boxH * finalScale;
+
+  // Dynamic vertical placement: respects subject headroom above and player UI / bottom delogo zones below
+  const bottomSafeRatio = hasBottomMask ? 0.185 : 0.135;
+  const bottomSafePx = Math.round(canvasHeight * bottomSafeRatio);
+  const minCenterY = Math.round(canvasHeight * 0.68 + scaledBoxH * 0.5);
+  const maxCenterY = Math.round(canvasHeight - bottomSafePx - scaledBoxH * 0.5);
+  const targetCenterY = Math.round(canvasHeight * (hasBottomMask ? 0.77 : 0.81));
+  const clampedCenterY =
+    minCenterY <= maxCenterY
+      ? Math.max(minCenterY, Math.min(maxCenterY, targetCenterY))
+      : maxCenterY;
+
+  const centerX = canvasWidth / 2;
+  const centerY = clampedCenterY + slideOffsetY;
 
   ctx.translate(centerX, centerY);
   ctx.scale(finalScale, finalScale);
 
-  // High-contrast dark backing pill with deep drop shadow & crisp subtle rim
+  // High-contrast dark backing pill with drop shadow & subtle rim
   ctx.save();
   ctx.shadowColor = 'rgba(0, 0, 0, 0.72)';
-  ctx.shadowBlur = Math.round(26 * scaleFactor);
-  ctx.shadowOffsetY = Math.round(8 * scaleFactor);
+  ctx.shadowBlur = Math.round(24 * scaleFactor);
+  ctx.shadowOffsetY = Math.round(7 * scaleFactor);
   const pillGrad = ctx.createLinearGradient(0, -boxH / 2, 0, boxH / 2);
   pillGrad.addColorStop(0, 'rgba(6, 10, 22, 0.84)');
   pillGrad.addColorStop(1, 'rgba(10, 16, 32, 0.90)');
@@ -290,47 +406,49 @@ export function drawCapCutPopCaption(params: {
   }
 
   const wordPopU = Math.min(1, activeWordLocalT / 0.085);
-  const activeWordScale =
-    1.045 + Math.sin(wordPopU * Math.PI) * 0.045;
+  const activeWordScale = 1.045 + Math.sin(wordPopU * Math.PI) * 0.045;
   const activeWordLiftY = -Math.round(2.5 * scaleFactor);
 
-  let cursorX = -totalW / 2;
-  active.words.forEach((word, idx) => {
-    const isHighlight = idx === activeWordIdx;
-    const wordW = widths[idx];
-    const wordCenterX = cursorX + wordW / 2;
+  lines.forEach((line, lineIdx) => {
+    const lineCenterY =
+      -contentH / 2 + lineHeight / 2 + lineIdx * (lineHeight + lineGap);
+    let cursorX = -line.totalW / 2;
 
-    ctx.save();
-    ctx.translate(wordCenterX, isHighlight ? activeWordLiftY : 0);
-    if (isHighlight) {
-      ctx.scale(activeWordScale, activeWordScale);
-      // Subtle controlled viral accent glow behind active word before crisp stroke & fill
+    line.items.forEach((item) => {
+      const isHighlight = item.origIdx === activeWordIdx;
+      const wordCenterX = cursorX + item.width / 2;
+
       ctx.save();
-      ctx.shadowColor = active.accentColor;
-      ctx.shadowBlur = Math.round(18 * scaleFactor);
-      ctx.shadowOffsetX = 0;
-      ctx.shadowOffsetY = 0;
-      ctx.fillStyle = active.accentColor;
-      ctx.globalAlpha = captionAlpha * 0.45;
-      ctx.fillText(word, -wordW / 2, 0);
+      ctx.translate(wordCenterX, lineCenterY + (isHighlight ? activeWordLiftY : 0));
+      if (isHighlight) {
+        ctx.scale(activeWordScale, activeWordScale);
+        ctx.save();
+        ctx.shadowColor = active.accentColor;
+        ctx.shadowBlur = Math.round(16 * scaleFactor);
+        ctx.shadowOffsetX = 0;
+        ctx.shadowOffsetY = 0;
+        ctx.fillStyle = active.accentColor;
+        ctx.globalAlpha = captionAlpha * 0.42;
+        ctx.fillText(item.word, -item.width / 2, 0);
+        ctx.restore();
+
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.88)';
+        ctx.shadowBlur = Math.round(14 * scaleFactor);
+        ctx.shadowOffsetY = Math.round(5 * scaleFactor);
+      } else {
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.76)';
+        ctx.shadowBlur = Math.round(10 * scaleFactor);
+        ctx.shadowOffsetY = Math.round(4 * scaleFactor);
+      }
+      ctx.lineWidth = Math.max(6, Math.round(fontSize * 0.2));
+      ctx.strokeStyle = '#050814';
+      ctx.strokeText(item.word, -item.width / 2, 0);
+      ctx.fillStyle = isHighlight ? active.accentColor : '#FFFFFF';
+      ctx.fillText(item.word, -item.width / 2, 0);
       ctx.restore();
 
-      ctx.shadowColor = 'rgba(0, 0, 0, 0.88)';
-      ctx.shadowBlur = Math.round(14 * scaleFactor);
-      ctx.shadowOffsetY = Math.round(5 * scaleFactor);
-    } else {
-      ctx.shadowColor = 'rgba(0, 0, 0, 0.76)';
-      ctx.shadowBlur = Math.round(10 * scaleFactor);
-      ctx.shadowOffsetY = Math.round(4 * scaleFactor);
-    }
-    ctx.lineWidth = Math.max(7, Math.round(16 * scaleFactor));
-    ctx.strokeStyle = '#050814';
-    ctx.strokeText(word, -wordW / 2, 0);
-    ctx.fillStyle = isHighlight ? active.accentColor : '#FFFFFF';
-    ctx.fillText(word, -wordW / 2, 0);
-    ctx.restore();
-
-    cursorX += wordW + spacing;
+      cursorX += item.width + spacing;
+    });
   });
 
   ctx.restore();

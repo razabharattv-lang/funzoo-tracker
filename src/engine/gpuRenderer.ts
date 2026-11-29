@@ -610,6 +610,7 @@ async function renderSinglePassWebCodecsWorker(params: {
         safeCropInsets: clip.safeCropInsets,
         watermarkZones: clip.watermarkZones,
         bumperTrimmedSec: clip.bumperTrimmedSec,
+        gradeProfile: clip.gradeProfile,
         sampleRate: voice.sampleRate,
         pcmSamples: pcmCopy.buffer,
       },
@@ -878,7 +879,22 @@ async function runSingleMediaRecorderAttempt(params: {
       // Ignore if browser restricts playbackRate on this stream
     }
 
-    // Precompute balanced cinematic radial vignette for crisp subject focus
+    const gp = clip.gradeProfile ?? {
+      meanLuma: 0.48,
+      contrastStd: 0.2,
+      detailEnergy: 0.085,
+      shadowLift: 0.012,
+      exposureShift: 0.01,
+      contrastGain: 1.08,
+      saturationGain: 1.09,
+      sharpnessGain: 0.48,
+      denoiseStrength: 0.22,
+      vignetteStrength: 0.14,
+    };
+
+    // Adaptive cinematic radial vignette scaled to scene luminance so dark frames never crush
+    const vigEdgeAlpha = Math.max(0.1, Math.min(0.32, gp.vignetteStrength * 1.75));
+    const vigMidAlpha = Number((vigEdgeAlpha * 0.28).toFixed(3));
     const vignetteGrad = ctx.createRadialGradient(
       width * 0.5,
       height * 0.46,
@@ -888,14 +904,17 @@ async function runSingleMediaRecorderAttempt(params: {
       Math.max(width, height) * 0.78
     );
     vignetteGrad.addColorStop(0, 'rgba(0, 0, 0, 0)');
-    vignetteGrad.addColorStop(0.72, 'rgba(10, 16, 28, 0.09)');
-    vignetteGrad.addColorStop(1, 'rgba(6, 11, 22, 0.34)');
+    vignetteGrad.addColorStop(0.74, `rgba(10, 16, 28, ${vigMidAlpha})`);
+    vignetteGrad.addColorStop(1, `rgba(6, 11, 22, ${vigEdgeAlpha.toFixed(3)})`);
 
-    // Unified natural-skin brilliance & clean shadow wash (zero harsh color cast)
+    // Adaptive highlight-safe brilliance wash (lifts dark scenes gently without washing out bright scenes)
+    const brightGuard = Math.max(0, Math.min(1, (0.68 - gp.meanLuma) / 0.35));
+    const topWashAlpha = Number((0.015 + brightGuard * 0.035).toFixed(3));
+    const midWashAlpha = Number((0.012 + brightGuard * 0.028).toFixed(3));
     const gradeWash = ctx.createLinearGradient(0, 0, 0, height);
-    gradeWash.addColorStop(0, 'rgba(255, 250, 242, 0.045)');
-    gradeWash.addColorStop(0.5, 'rgba(255, 248, 238, 0.035)');
-    gradeWash.addColorStop(1, 'rgba(10, 16, 28, 0.09)');
+    gradeWash.addColorStop(0, `rgba(255, 250, 242, ${topWashAlpha})`);
+    gradeWash.addColorStop(0.5, `rgba(255, 248, 238, ${midWashAlpha})`);
+    gradeWash.addColorStop(1, `rgba(10, 16, 28, ${(0.04 + vigEdgeAlpha * 0.16).toFixed(3)})`);
 
     // Fast tiny scratch canvas for hardware-safe frosted corner delogo patching (<0.2ms/zone
     // instead of full-canvas CPU blur(16px) which throttles MediaRecorder to ~3fps / 2s clips)
@@ -951,16 +970,20 @@ async function runSingleMediaRecorderAttempt(params: {
         ctx.shadowOffsetY = 0;
         ctx.clearRect(0, 0, width, height);
 
-        const dynContrast = (1.12 + pacing.transitionPulse * 0.28).toFixed(3);
-        const dynSaturate = (1.14 + pacing.transitionPulse * 0.14).toFixed(3);
-        const dynBright = (1.035 + pacing.transitionPulse * 0.045).toFixed(3);
+        const baseBright = Math.max(
+          0.97,
+          Math.min(1.11, 1 + gp.exposureShift + gp.shadowLift * 0.55)
+        );
+        const dynContrast = (gp.contrastGain + pacing.transitionPulse * 0.22).toFixed(3);
+        const dynSaturate = (gp.saturationGain + pacing.transitionPulse * 0.11).toFixed(3);
+        const dynBright = (baseBright + pacing.transitionPulse * 0.035).toFixed(3);
 
         ctx.save();
         ctx.filter = `contrast(${dynContrast}) saturate(${dynSaturate}) brightness(${dynBright})`;
         ctx.drawImage(video, zoomSx, zoomSy, zoomSw, zoomSh, 0, 0, width, height);
         ctx.restore();
 
-        // Unified natural-skin brilliance wash + balanced clarity vignette
+        // Adaptive highlight-safe brilliance wash + balanced clarity vignette
         ctx.save();
         ctx.globalCompositeOperation = 'soft-light';
         ctx.fillStyle = gradeWash;
@@ -971,13 +994,15 @@ async function runSingleMediaRecorderAttempt(params: {
         ctx.fillRect(0, 0, width, height);
 
         if (pacing.transitionPulse > 0.03) {
-          ctx.fillStyle = `rgba(255, 255, 255, ${(pacing.transitionPulse * 0.16).toFixed(3)})`;
+          ctx.fillStyle = `rgba(255, 255, 255, ${(pacing.transitionPulse * 0.14).toFixed(3)})`;
           ctx.fillRect(0, 0, width, height);
         }
 
-        // Seamless blended corner delogo patch via downsampled clean-neighbor upscale (fast & Safari-safe)
+        // Seamless blended corner delogo patch ONLY for actually detected watermark zones
+        let hasBottomMask = false;
         for (const z of clip.watermarkZones) {
           if (elapsedSec >= z.startSec && elapsedSec <= z.endSec + 0.05) {
+            if (z.box[3] > 0.78) hasBottomMask = true;
             const zx = Math.round(z.box[0] * width);
             const zy = Math.round(z.box[1] * height);
             const zw = Math.max(12, Math.round((z.box[2] - z.box[0]) * width));
@@ -1029,14 +1054,13 @@ async function runSingleMediaRecorderAttempt(params: {
           }
         }
 
-        // Clean, punchy outro/end-card mask finish in the closing window so no leftover creator logo flashes
-        const outroWindow = clip.bumperTrimmedSec > 0 ? 0.45 : 0.28;
-        if (durationSec - elapsedSec < outroWindow) {
+        // Apply closing fade polish ONLY when an actual trailing end-card/bumper was detected & trimmed
+        if (clip.bumperTrimmedSec > 0 && durationSec - elapsedSec < 0.36) {
           const outroProg = Math.max(
             0,
-            Math.min(1, (outroWindow - (durationSec - elapsedSec)) / outroWindow)
+            Math.min(1, (0.36 - (durationSec - elapsedSec)) / 0.36)
           );
-          const fadeAlpha = outroProg * outroProg * (clip.bumperTrimmedSec > 0 ? 0.98 : 0.85);
+          const fadeAlpha = outroProg * outroProg * 0.92;
           ctx.fillStyle = `rgba(7, 11, 22, ${fadeAlpha.toFixed(3)})`;
           ctx.fillRect(0, 0, width, height);
         }
@@ -1054,6 +1078,7 @@ async function runSingleMediaRecorderAttempt(params: {
           language,
           canvasWidth: width,
           canvasHeight: height,
+          hasBottomMask,
         });
         ctx.restore();
         drawnRealVideoFrames++;

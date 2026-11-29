@@ -1,6 +1,7 @@
 import { analyzeVideoTimelineLocally } from './offlineModels';
 import { PIPELINE_15_WORKER_MODELS } from './modelRouter';
 import type {
+  AdaptiveGradeProfile,
   PacingBeat,
   PacingBeatKind,
   PreparedVisualClip,
@@ -16,78 +17,125 @@ function clamp(v: number, min: number, max: number): number {
 }
 
 function clampSafeCrop(crop: SafeCropInsets): SafeCropInsets {
-  // Enforce subject-safe anti-copyright edge crop (4.5%–7.0%) to strip raw borders & watermarks
+  // Adaptive edge crop: keep 0% on clean borders and apply targeted inset (<= 6%) only where edge marks/letterboxing were detected
   return {
-    top: Number(clamp(Math.max(0.045, crop.top || 0), 0.045, 0.07).toFixed(4)),
-    bottom: Number(clamp(Math.max(0.045, crop.bottom || 0), 0.045, 0.07).toFixed(4)),
-    left: Number(clamp(Math.max(0.045, crop.left || 0), 0.045, 0.07).toFixed(4)),
-    right: Number(clamp(Math.max(0.045, crop.right || 0), 0.045, 0.07).toFixed(4)),
+    top: Number(clamp(crop.top || 0, 0, 0.06).toFixed(4)),
+    bottom: Number(clamp(crop.bottom || 0, 0, 0.06).toFixed(4)),
+    left: Number(clamp(crop.left || 0, 0, 0.06).toFixed(4)),
+    right: Number(clamp(crop.right || 0, 0, 0.06).toFixed(4)),
   };
 }
 
-function ensureTopCornerMasks(
+function resolveDetectedLogoMasks(
   existing: WatermarkZone[],
   clipDur: number
 ): WatermarkZone[] {
   const dur = Number(Math.max(1, clipDur).toFixed(2));
-  const outroStart = Number(Math.max(0, dur - 1.8).toFixed(2));
-  const defaults: WatermarkZone[] = [
-    {
-      id: 'wm_top_left_cover',
-      startSec: 0,
-      endSec: dur,
-      box: [0.0, 0.0, 0.28, 0.11],
-      action: 'gpu_delogo_patch',
-      label: 'Top-left corner delogo patch',
-    },
-    {
-      id: 'wm_top_right_cover',
-      startSec: 0,
-      endSec: dur,
-      box: [0.72, 0.0, 1.0, 0.11],
-      action: 'gpu_delogo_patch',
-      label: 'Top-right corner delogo patch',
-    },
-    {
-      id: 'wm_bottom_right_badge',
-      startSec: 0,
-      endSec: dur,
-      box: [0.64, 0.85, 1.0, 1.0],
-      action: 'gpu_delogo_patch',
-      label: 'Bottom-right creator badge patch',
-    },
-    {
-      id: 'wm_outro_tail_badge',
-      startSec: outroStart,
-      endSec: dur,
-      box: [0.0, 0.85, 0.38, 1.0],
-      action: 'gpu_delogo_patch',
-      label: 'Outro tail bottom-left badge patch',
-    },
-    {
-      id: 'wm_outro_top_tag',
-      startSec: outroStart,
-      endSec: dur,
-      box: [0.24, 0.0, 0.76, 0.11],
-      action: 'gpu_delogo_patch',
-      label: 'Outro tail top creator tag patch',
-    },
-    {
-      id: 'wm_outro_bottom_center_id',
-      startSec: outroStart,
-      endSec: dur,
-      box: [0.24, 0.88, 0.76, 1.0],
-      action: 'gpu_delogo_patch',
-      label: 'Outro tail bottom-center creator ID patch',
-    },
-  ];
+  const merged: WatermarkZone[] = [];
 
-  // Guarantee all 6 corner & outro-tail delogo zones fit inside the GPU shader's 6-zone array
-  const extraNonTop = existing.filter((z) => {
-    const cy = (z.box[1] + z.box[3]) / 2;
-    return cy >= 0.5 && z.action === 'gpu_delogo_patch';
-  });
-  return [...defaults, ...extraNonTop].slice(0, 6);
+  for (const z of existing) {
+    if (z.action !== 'gpu_delogo_patch') continue;
+    const x1 = Number(clamp(z.box[0], 0, 0.94).toFixed(4));
+    const y1 = Number(clamp(z.box[1], 0, 0.94).toFixed(4));
+    const x2 = Number(clamp(z.box[2], x1 + 0.03, 1).toFixed(4));
+    const y2 = Number(clamp(z.box[3], y1 + 0.03, 1).toFixed(4));
+    const startSec = Number(clamp(z.startSec, 0, Math.max(0, dur - 0.15)).toFixed(2));
+    const endSec = Number(clamp(z.endSec, startSec + 0.15, dur).toFixed(2));
+
+    // Avoid duplicate overlapping masks on the exact same corner & time window
+    const duplicate = merged.some((m) => {
+      const overlapX = Math.max(0, Math.min(m.box[2], x2) - Math.max(m.box[0], x1));
+      const overlapY = Math.max(0, Math.min(m.box[3], y2) - Math.max(m.box[1], y1));
+      const interArea = overlapX * overlapY;
+      const areaA = (m.box[2] - m.box[0]) * (m.box[3] - m.box[1]);
+      const areaB = (x2 - x1) * (y2 - y1);
+      const spatialIoU = interArea / Math.max(0.0001, areaA + areaB - interArea);
+      const timeOverlap = Math.min(m.endSec, endSec) - Math.max(m.startSec, startSec) > 0.25;
+      return spatialIoU > 0.55 && timeOverlap;
+    });
+    if (duplicate) continue;
+
+    merged.push({
+      id: z.id || `wm_detected_${merged.length + 1}`,
+      startSec,
+      endSec,
+      box: [x1, y1, x2, y2],
+      action: 'gpu_delogo_patch',
+      label: z.label || 'Detected corner logo patch',
+    });
+    if (merged.length >= 6) break;
+  }
+
+  return merged;
+}
+
+function computeAdaptiveGradeProfile(
+  meanLuma: number,
+  contrastStd: number,
+  detailEnergy: number
+): AdaptiveGradeProfile {
+  const luma = clamp(meanLuma, 0.05, 0.95);
+  const std = clamp(contrastStd, 0.03, 0.45);
+  const detail = clamp(detailEnergy, 0.01, 0.35);
+
+  // Dark footage lifts shadows smoothly; bright footage preserves highlights with near-zero lift
+  const darknessFactor = clamp((0.46 - luma) / 0.32, 0, 1);
+  const brightnessFactor = clamp((luma - 0.58) / 0.28, 0, 1);
+
+  const shadowLift = Number((0.006 + darknessFactor * 0.052 - brightnessFactor * 0.004).toFixed(4));
+  const exposureShift = Number(
+    clamp(0.008 + darknessFactor * 0.036 - brightnessFactor * 0.022, -0.018, 0.048).toFixed(4)
+  );
+
+  // Flat/low-contrast scenes get crisp tonal expansion; already high-contrast scenes stay controlled
+  const flatnessFactor = clamp((0.21 - std) / 0.14, 0, 1);
+  const highContrastFactor = clamp((std - 0.25) / 0.14, 0, 1);
+  const contrastGain = Number(
+    clamp(
+      1.07 + flatnessFactor * 0.08 - highContrastFactor * 0.035 - brightnessFactor * 0.02,
+      1.02,
+      1.15
+    ).toFixed(3)
+  );
+
+  // Subtle natural vibrance — restrained on bright/high-contrast scenes to protect skin tones
+  const saturationGain = Number(
+    clamp(1.09 + flatnessFactor * 0.05 - brightnessFactor * 0.03, 1.04, 1.14).toFixed(3)
+  );
+
+  // Soft footage gets clean midtone clarity; noisy dark or already crisp footage restrains sharpening
+  const softnessFactor = clamp((0.11 - detail) / 0.08, 0, 1);
+  const crispnessFactor = clamp((detail - 0.12) / 0.12, 0, 1);
+  const sharpnessGain = Number(
+    clamp(
+      0.48 + softnessFactor * 0.16 - crispnessFactor * 0.22 - darknessFactor * 0.1,
+      0.22,
+      0.64
+    ).toFixed(3)
+  );
+
+  // Adaptive low-variance denoising lifts cleanly in darker footage without softening detailed scenes
+  const denoiseStrength = Number(
+    clamp(0.2 + darknessFactor * 0.18 - crispnessFactor * 0.06, 0.14, 0.38).toFixed(3)
+  );
+
+  // Gentle vignette: lighter on already dark scenes so edges never crush to black
+  const vignetteStrength = Number(
+    clamp(0.14 - darknessFactor * 0.06 + brightnessFactor * 0.03, 0.06, 0.18).toFixed(3)
+  );
+
+  return {
+    meanLuma: Number(luma.toFixed(3)),
+    contrastStd: Number(std.toFixed(3)),
+    detailEnergy: Number(detail.toFixed(3)),
+    shadowLift,
+    exposureShift,
+    contrastGain,
+    saturationGain,
+    sharpnessGain,
+    denoiseStrength,
+    vignetteStrength,
+  };
 }
 
 function sanitizeWatermarkZones(
@@ -392,16 +440,20 @@ async function detectLeadingDeadAirSec(
 }
 
 /**
- * Probes the final 0.2s..3.0s tail of a clip to detect dark/solid/static social end-cards
- * or creator-logo outro screens so they are cleanly trimmed without truncating real action.
+ * Probes the final tail of a clip against a reference mid-body frame to dynamically distinguish:
+ * 1) Full-frame static, solid, or uniform-border end-cards -> trim cleanly (`outroTrimSec`)
+ * 2) Localized trailing corner/edge logo overlays over live action -> mask only that detected corner (`trailingLogoZones`)
+ * Never applies a blind cut when real motion continues through the end of the clip.
  */
-async function detectTrailingOutroSec(
+async function detectTrailingOutroAndLogos(
   source: SourceMediaItem,
   totalDur: number
-): Promise<number> {
-  if (totalDur < 6 || typeof document === 'undefined') return 0;
-  const maxDetectTrim = totalDur >= 10 ? 2.65 : 1.75;
-  const offsetsFromEnd = [0.15, 0.55, 1.0, 1.5, 2.05, 2.55].filter((o) => o <= maxDetectTrim);
+): Promise<{ outroTrimSec: number; trailingLogoZones: WatermarkZone[] }> {
+  if (totalDur < 4 || typeof document === 'undefined') {
+    return { outroTrimSec: 0, trailingLogoZones: [] };
+  }
+  const maxDetectTrim = totalDur >= 10 ? 2.65 : Math.min(1.8, totalDur * 0.28);
+  const offsetsFromEnd = [0.14, 0.5, 0.92, 1.4, 1.95, 2.5].filter((o) => o <= maxDetectTrim);
   const video = document.createElement('video');
   video.muted = true;
   video.playsInline = true;
@@ -434,7 +486,9 @@ async function detectTrailingOutroSec(
         video.load();
       });
     }
-    if (video.readyState < 2 || video.videoWidth <= 0) return 0;
+    if (video.readyState < 2 || video.videoWidth <= 0) {
+      return { outroTrimSec: 0, trailingLogoZones: [] };
+    }
 
     const cw = 48;
     const ch = 48;
@@ -442,73 +496,172 @@ async function detectTrailingOutroSec(
     canvas.width = cw;
     canvas.height = ch;
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    if (!ctx) return 0;
+    if (!ctx) return { outroTrimSec: 0, trailingLogoZones: [] };
 
+    const cornerDefs: {
+      id: string;
+      label: string;
+      x0: number;
+      y0: number;
+      x1: number;
+      y1: number;
+      box: [number, number, number, number];
+    }[] = [
+      { id: 'wm_tail_tl', label: 'Trailing top-left logo', x0: 0, y0: 0, x1: 14, y1: 7, box: [0.0, 0.0, 0.3, 0.14] },
+      { id: 'wm_tail_tr', label: 'Trailing top-right logo', x0: 34, y0: 0, x1: 48, y1: 7, box: [0.7, 0.0, 1.0, 0.14] },
+      { id: 'wm_tail_bl', label: 'Trailing bottom-left logo', x0: 0, y0: 41, x1: 16, y1: 48, box: [0.0, 0.85, 0.34, 1.0] },
+      { id: 'wm_tail_br', label: 'Trailing bottom-right logo', x0: 32, y0: 41, x1: 48, y1: 48, box: [0.66, 0.85, 1.0, 1.0] },
+      { id: 'wm_tail_tc', label: 'Trailing top-center tag', x0: 14, y0: 0, x1: 34, y1: 6, box: [0.28, 0.0, 0.72, 0.12] },
+      { id: 'wm_tail_bc', label: 'Trailing bottom-center ID', x0: 14, y0: 42, x1: 34, y1: 48, box: [0.28, 0.87, 0.72, 1.0] },
+    ];
+
+    const tailFrames: { timeSec: number; pixels: Uint8ClampedArray }[] = [];
     let trimFromEnd = 0;
     let prevPixels: Uint8ClampedArray | null = null;
+    let keepCheckingOutro = true;
+
     for (let i = 0; i < offsetsFromEnd.length; i++) {
       const off = offsetsFromEnd[i];
-      const probeT = Math.max(0.5, totalDur - off);
+      const probeT = Math.max(0.4, totalDur - off);
       await seekVideo(video, probeT);
       if (video.readyState < 2 || video.videoWidth <= 0) break;
       ctx.drawImage(video, 0, 0, cw, ch);
       const data = ctx.getImageData(0, 0, cw, ch).data;
+      const snapshot = new Uint8ClampedArray(data);
+      if (tailFrames.length < 4) {
+        tailFrames.push({ timeSec: probeT, pixels: snapshot });
+      }
 
-      let sumLuma = 0;
-      let sumSq = 0;
-      let borderLumaSum = 0;
-      let borderLumaSq = 0;
-      let borderCount = 0;
-      let diffSum = 0;
-      const n = cw * ch;
+      if (keepCheckingOutro) {
+        let sumLuma = 0;
+        let sumSq = 0;
+        let borderLumaSum = 0;
+        let borderLumaSq = 0;
+        let borderCount = 0;
+        let diffSum = 0;
+        const n = cw * ch;
 
-      for (let y = 0; y < ch; y++) {
-        for (let x = 0; x < cw; x++) {
-          const p = (y * cw + x) * 4;
-          const l = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
-          sumLuma += l;
-          sumSq += l * l;
-          if (x < 6 || x >= cw - 6 || y < 6 || y >= ch - 6) {
-            borderLumaSum += l;
-            borderLumaSq += l * l;
-            borderCount++;
+        for (let y = 0; y < ch; y++) {
+          for (let x = 0; x < cw; x++) {
+            const p = (y * cw + x) * 4;
+            const l = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+            sumLuma += l;
+            sumSq += l * l;
+            if (x < 6 || x >= cw - 6 || y < 6 || y >= ch - 6) {
+              borderLumaSum += l;
+              borderLumaSq += l * l;
+              borderCount++;
+            }
+            if (prevPixels) {
+              diffSum +=
+                Math.abs(data[p] - prevPixels[p]) +
+                Math.abs(data[p + 1] - prevPixels[p + 1]) +
+                Math.abs(data[p + 2] - prevPixels[p + 2]);
+            }
           }
-          if (prevPixels) {
-            diffSum +=
-              Math.abs(data[p] - prevPixels[p]) +
-              Math.abs(data[p + 1] - prevPixels[p + 1]) +
-              Math.abs(data[p + 2] - prevPixels[p + 2]);
+        }
+        const meanLuma = sumLuma / n;
+        const stdLuma = Math.sqrt(Math.max(0, sumSq / n - meanLuma * meanLuma));
+        const borderMean = borderLumaSum / Math.max(1, borderCount);
+        const borderStd = Math.sqrt(
+          Math.max(0, borderLumaSq / Math.max(1, borderCount) - borderMean * borderMean)
+        );
+        const meanDiff = prevPixels ? diffSum / (n * 3) : 99;
+
+        // Detect genuine static, solid, or uniform-border end-card screens (never live dynamic footage)
+        const isOutroCard =
+          meanLuma < 20 ||
+          meanLuma > 240 ||
+          stdLuma < 9.5 ||
+          (borderMean < 16 && stdLuma < 32) ||
+          (borderStd < 12 && stdLuma < 36) ||
+          (prevPixels !== null && meanDiff < 2.6) ||
+          (prevPixels !== null &&
+            meanDiff < 4.5 &&
+            (borderMean < 26 || borderMean > 228 || borderStd < 18));
+
+        if (isOutroCard) {
+          trimFromEnd = Math.min(maxDetectTrim, off + 0.18);
+          prevPixels = snapshot;
+        } else {
+          keepCheckingOutro = false;
+        }
+      }
+      if (!keepCheckingOutro && tailFrames.length >= 3) break;
+    }
+
+    // If no full-frame outro card was trimmed, inspect tailFrames for localized static high-edge corner logos
+    const trailingLogoZones: WatermarkZone[] = [];
+    if (trimFromEnd === 0 && tailFrames.length >= 3) {
+      // Compare center motion vs corner stability across the last 3 tail frames
+      let centerDiffSum = 0;
+      let centerCount = 0;
+      for (let f = 1; f < tailFrames.length; f++) {
+        const a = tailFrames[f - 1].pixels;
+        const b = tailFrames[f].pixels;
+        for (let y = 12; y < 36; y++) {
+          for (let x = 12; x < 36; x++) {
+            const p = (y * cw + x) * 4;
+            centerDiffSum +=
+              (Math.abs(a[p] - b[p]) + Math.abs(a[p + 1] - b[p + 1]) + Math.abs(a[p + 2] - b[p + 2])) / 3;
+            centerCount++;
           }
         }
       }
-      const meanLuma = sumLuma / n;
-      const stdLuma = Math.sqrt(Math.max(0, sumSq / n - meanLuma * meanLuma));
-      const borderMean = borderLumaSum / Math.max(1, borderCount);
-      const borderStd = Math.sqrt(
-        Math.max(0, borderLumaSq / Math.max(1, borderCount) - borderMean * borderMean)
-      );
-      const meanDiff = prevPixels ? diffSum / (n * 3) : 99;
+      const centerMotion = centerDiffSum / Math.max(1, centerCount);
 
-      // Dark, white, colored-gradient, or static TikTok/Reels/Shorts end-cards have uniform borders or near-zero motion
-      const isOutroCard =
-        meanLuma < 24 ||
-        meanLuma > 236 ||
-        stdLuma < 11 ||
-        (borderMean < 18 && stdLuma < 36) ||
-        (borderStd < 15 && stdLuma < 42) ||
-        (prevPixels !== null && meanDiff < 3.4) ||
-        (prevPixels !== null && meanDiff < 5.5 && (borderMean < 32 || borderMean > 224 || borderStd < 22));
-
-      if (isOutroCard) {
-        trimFromEnd = Math.min(maxDetectTrim, off + 0.2);
-        prevPixels = new Uint8ClampedArray(data);
-      } else {
-        break;
+      if (centerMotion > 6.5) {
+        const tailStartSec = Number(
+          Math.max(0, tailFrames[tailFrames.length - 1].timeSec - 0.25).toFixed(2)
+        );
+        for (const c of cornerDefs) {
+          let stableDiff = 0;
+          let edgeEnergy = 0;
+          let pixelsChecked = 0;
+          for (let f = 1; f < tailFrames.length; f++) {
+            const a = tailFrames[f - 1].pixels;
+            const b = tailFrames[f].pixels;
+            for (let y = c.y0; y < c.y1; y++) {
+              for (let x = c.x0; x < c.x1; x++) {
+                const p = (y * cw + x) * 4;
+                stableDiff +=
+                  (Math.abs(a[p] - b[p]) +
+                    Math.abs(a[p + 1] - b[p + 1]) +
+                    Math.abs(a[p + 2] - b[p + 2])) /
+                  3;
+                if (x + 1 < c.x1) {
+                  const pr = (y * cw + x + 1) * 4;
+                  const l1 = 0.299 * a[p] + 0.587 * a[p + 1] + 0.114 * a[p + 2];
+                  const l2 = 0.299 * a[pr] + 0.587 * a[pr + 1] + 0.114 * a[pr + 2];
+                  edgeEnergy += Math.abs(l1 - l2);
+                }
+                pixelsChecked++;
+              }
+            }
+          }
+          const avgDiff = stableDiff / Math.max(1, pixelsChecked);
+          const avgEdge = edgeEnergy / Math.max(1, pixelsChecked);
+          // A corner badge/logo is temporally locked (very low diff) AND has crisp text/icon edges
+          if (avgDiff < Math.min(4.2, centerMotion * 0.42) && avgEdge > 11.5) {
+            trailingLogoZones.push({
+              id: c.id,
+              startSec: tailStartSec,
+              endSec: Number(totalDur.toFixed(2)),
+              box: c.box,
+              action: 'gpu_delogo_patch',
+              label: c.label,
+            });
+          }
+        }
       }
     }
-    return Number(trimFromEnd.toFixed(2));
+
+    return {
+      outroTrimSec: Number(trimFromEnd.toFixed(2)),
+      trailingLogoZones,
+    };
   } catch {
-    return 0;
+    return { outroTrimSec: 0, trailingLogoZones: [] };
   } finally {
     video.onloadeddata = null;
     video.oncanplay = null;
@@ -531,6 +684,7 @@ async function buildStampedContactSheet(params: {
   timestampsSec: number[];
   framesRendered: number;
   contactSheetBytes: number;
+  gradeProfile: AdaptiveGradeProfile;
 }> {
   const { source, startSec, endSec, crop } = params;
   const clipDur = Math.max(1, endSec - startSec);
@@ -607,6 +761,14 @@ async function buildStampedContactSheet(params: {
       );
     }
 
+    // Lightweight raw-frame meter canvas (64x64) to measure true luminance, contrast & edge detail
+    const meterW = 64;
+    const meterH = 64;
+    const meterCanvas = document.createElement('canvas');
+    meterCanvas.width = meterW;
+    meterCanvas.height = meterH;
+    const meterCtx = meterCanvas.getContext('2d', { willReadFrequently: true });
+
     ctx.fillStyle = '#0F172A';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
 
@@ -629,6 +791,12 @@ async function buildStampedContactSheet(params: {
     }
 
     let framesRendered = 0;
+    let totalLumaSum = 0;
+    let totalLumaSqSum = 0;
+    let totalDetailSum = 0;
+    let totalMeterPixels = 0;
+    let totalDetailPairs = 0;
+
     for (let i = 0; i < totalTiles; i++) {
       const localSec = timestampsSec[i];
       const absSec = startSec + localSec;
@@ -642,8 +810,45 @@ async function buildStampedContactSheet(params: {
 
       if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
         try {
+          let frameFilter = 'contrast(1.07) saturate(1.09) brightness(1.015)';
+          if (meterCtx) {
+            meterCtx.drawImage(video, coverSx, coverSy, coverSw, coverSh, 0, 0, meterW, meterH);
+            const px = meterCtx.getImageData(0, 0, meterW, meterH).data;
+            let fLumaSum = 0;
+            let fLumaSqSum = 0;
+            let fDetailSum = 0;
+            let fPairs = 0;
+            const fN = meterW * meterH;
+            for (let y = 0; y < meterH; y++) {
+              for (let x = 0; x < meterW; x++) {
+                const p = (y * meterW + x) * 4;
+                const l = (0.299 * px[p] + 0.587 * px[p + 1] + 0.114 * px[p + 2]) / 255;
+                fLumaSum += l;
+                fLumaSqSum += l * l;
+                if (x + 1 < meterW) {
+                  const pr = p + 4;
+                  const lr = (0.299 * px[pr] + 0.587 * px[pr + 1] + 0.114 * px[pr + 2]) / 255;
+                  fDetailSum += Math.abs(l - lr);
+                  fPairs++;
+                }
+              }
+            }
+            totalLumaSum += fLumaSum;
+            totalLumaSqSum += fLumaSqSum;
+            totalDetailSum += fDetailSum;
+            totalMeterPixels += fN;
+            totalDetailPairs += fPairs;
+
+            const fMean = fLumaSum / fN;
+            const fStd = Math.sqrt(Math.max(0, fLumaSqSum / fN - fMean * fMean));
+            const fDetail = fDetailSum / Math.max(1, fPairs);
+            const tileGrade = computeAdaptiveGradeProfile(fMean, fStd, fDetail);
+            const brightMul = clamp(1 + tileGrade.exposureShift + tileGrade.shadowLift * 0.45, 0.97, 1.1);
+            frameFilter = `contrast(${tileGrade.contrastGain.toFixed(3)}) saturate(${tileGrade.saturationGain.toFixed(3)}) brightness(${brightMul.toFixed(3)})`;
+          }
+
           ctx.save();
-          ctx.filter = 'contrast(1.12) saturate(1.14) brightness(1.035)';
+          ctx.filter = frameFilter;
           ctx.drawImage(video, coverSx, coverSy, coverSw, coverSh, dx, dy, tileW, tileH);
           ctx.restore();
           framesRendered += 1;
@@ -665,6 +870,19 @@ async function buildStampedContactSheet(params: {
         'Step 2 could not render any readable video frames onto the canvas. Please upload a standard H.264 MP4 or WebM file.'
       );
     }
+
+    const clipMeanLuma = totalMeterPixels > 0 ? totalLumaSum / totalMeterPixels : 0.48;
+    const clipContrastStd =
+      totalMeterPixels > 0
+        ? Math.sqrt(Math.max(0, totalLumaSqSum / totalMeterPixels - clipMeanLuma * clipMeanLuma))
+        : 0.2;
+    const clipDetailEnergy =
+      totalDetailPairs > 0 ? totalDetailSum / totalDetailPairs : 0.085;
+    const gradeProfile = computeAdaptiveGradeProfile(
+      clipMeanLuma,
+      clipContrastStd,
+      clipDetailEnergy
+    );
 
     // Verify rendered contact sheet actually contains non-uniform pixel content (not a solid blank frame)
     try {
@@ -698,7 +916,7 @@ async function buildStampedContactSheet(params: {
         'Step 2 generated an empty contact sheet JPEG. Please re-upload a standard MP4 or WebM video.'
       );
     }
-    return { jpegBase64, timestampsSec, framesRendered, contactSheetBytes };
+    return { jpegBase64, timestampsSec, framesRendered, contactSheetBytes, gradeProfile };
   } finally {
     video.onloadeddata = null;
     video.oncanplay = null;
@@ -713,16 +931,54 @@ async function buildStampedContactSheet(params: {
   }
 }
 
+function applyCustomEditInstructionsToBeats(
+  beats: PacingBeat[],
+  customInstructions: string
+): PacingBeat[] {
+  const lower = customInstructions.trim().toLowerCase();
+  if (!lower || beats.length === 0) return beats;
+
+  const wantsFast = /\b(fast|quick|punchy|rapid|high energy|hyper|energetic|snappy)\b/.test(lower);
+  const wantsSlow = /\b(slow|calm|steady|smooth|cinematic|relaxed|documentary|no zoom|minimal)\b/.test(
+    lower
+  );
+  const wantsZoom = /\b(zoom|close[- ]?up|punch[- ]?in|dramatic)\b/.test(lower);
+
+  if (!wantsFast && !wantsSlow && !wantsZoom) return beats;
+
+  return beats.map((b) => {
+    let zoomFrom = b.zoomFrom;
+    let zoomTo = b.zoomTo;
+    let flash = b.transitionFlash;
+    if (wantsSlow) {
+      zoomFrom = Number(clamp(1.02 + (zoomFrom - 1.02) * 0.45, 1.02, 1.06).toFixed(3));
+      zoomTo = Number(clamp(1.03 + (zoomTo - 1.03) * 0.45, 1.02, 1.07).toFixed(3));
+      flash = Number((flash * 0.45).toFixed(3));
+    } else if (wantsFast || wantsZoom) {
+      const boost = wantsZoom ? 0.025 : 0.015;
+      zoomTo = Number(clamp(zoomTo + boost, 1.04, 1.13).toFixed(3));
+      flash = Number(clamp(flash + (wantsFast ? 0.025 : 0.015), 0, 0.14).toFixed(3));
+    }
+    return {
+      ...b,
+      zoomFrom,
+      zoomTo,
+      transitionFlash: flash,
+    };
+  });
+}
+
 /**
- * STEP 1 (Fetch & Smart Clipping):
- * Inspects real duration & keyframes locally (0 cloud AI calls so Step 3 keeps full quota)
- * and slices segments cleanly without hardcoded short-duration limits.
+ * STAGE 1 (Clean Base Video Assembly):
+ * Inspects real duration & keyframes locally, trims dead-air/detected end-cards,
+ * adapts scene cuts & pacing to Custom Editing Instructions, and preserves full duration.
  */
 export async function inspectAndSliceSegmentsStep1(params: {
   source: SourceMediaItem;
+  customInstructions?: string;
   onProgress?: (detail: string) => void;
 }): Promise<{ segments: ViralSegment[]; inspectorModel: string; framesSampled: number }> {
-  const { source, onProgress } = params;
+  const { source, customInstructions = '', onProgress } = params;
   if (
     !source ||
     !source.objectUrl ||
@@ -732,7 +988,7 @@ export async function inspectAndSliceSegmentsStep1(params: {
     source.height <= 0
   ) {
     throw new Error(
-      'Step 1 failed: source video metadata is incomplete or unreadable. Please upload a valid local MP4/MOV/WebM video file.'
+      'Stage 1 failed: source video metadata is incomplete or unreadable. Please upload a valid local MP4/MOV/WebM video file.'
     );
   }
 
@@ -741,54 +997,55 @@ export async function inspectAndSliceSegmentsStep1(params: {
   const scan = await analyzeVideoTimelineLocally(source, onProgress);
   if (scan.framesSampled <= 0) {
     throw new Error(
-      'Step 1 failed: zero video frames could be decoded from this source. Please upload a standard H.264 MP4 or WebM file directly.'
+      'Stage 1 failed: zero video frames could be decoded from this source. Please upload a standard H.264 MP4 or WebM file directly.'
     );
   }
 
   const totalDur = Math.max(1, source.durationSec);
-  // Trim trailing outro/creator-logo end-card cleanly while preserving full main clip duration
-  const detectedOutroTail = await detectTrailingOutroSec(source, totalDur);
-  const baseOutroTrim =
-    totalDur >= 6
-      ? scan.hasOutroBumper || source.trimSocialEndCard
-        ? 1.75
-        : totalDur <= 45
-        ? 1.55
-        : 1.45
-      : totalDur >= 3.5
-      ? Number(Math.min(1.0, totalDur * 0.18).toFixed(2))
-      : 0;
-  const outroTrim = Number(
-    Math.min(totalDur >= 10 ? 2.65 : 1.8, Math.max(baseOutroTrim, detectedOutroTail)).toFixed(2)
+  const lowerInstr = customInstructions.trim().toLowerCase();
+  const forceKeepFullEnd = /\b(keep full|no trim|don'?t trim|do not trim|keep outro)\b/.test(
+    lowerInstr
   );
-  const usableEnd = Number(Math.max(2, totalDur - outroTrim).toFixed(2));
+
+  // Signal-driven outro & trailing corner logo detection: trim ONLY when an actual end-card/bumper is detected
+  const tailScan = await detectTrailingOutroAndLogos(source, totalDur);
+  const corroboratedBumperTrim = forceKeepFullEnd
+    ? 0
+    : tailScan.outroTrimSec > 0
+    ? tailScan.outroTrimSec
+    : scan.hasOutroBumper && totalDur >= 6
+    ? Number(Math.min(1.4, totalDur * 0.14).toFixed(2))
+    : 0;
+  const outroTrim = Number(
+    clamp(corroboratedBumperTrim, 0, Math.min(2.65, Math.max(0, totalDur - 2.0))).toFixed(2)
+  );
+  const usableEnd = Number(Math.max(1.5, totalDur - outroTrim).toFixed(2));
   const safeCrop = clampSafeCrop(scan.suggestedSafeCropInsets);
 
-  // Preserve the full intended edited duration (short clips OR 1-2+ minute explainers)
-  // while cleanly trimming leading black/blank intro dead-air (capped at 0.85s) so hooks hit immediately.
+  // Preserve full clip duration while trimming only genuine dark/blank intro dead-air (capped at 0.85s)
   const primaryWin = scan.highActionWindows[0];
-  const detectedIntroDeadAir = await detectLeadingDeadAirSec(source, totalDur);
+  const detectedIntroDeadAir = forceKeepFullEnd
+    ? 0
+    : await detectLeadingDeadAirSec(source, totalDur);
   const rawStartSec = Math.max(primaryWin?.startSec ?? 0, detectedIntroDeadAir);
   const startSec = Number(clamp(rawStartSec, 0, Math.max(0, usableEnd - 1.2)).toFixed(2));
   const endSec = Number(clamp(usableEnd, startSec + 1.2, totalDur).toFixed(2));
   const climaxSec = Number(
     clamp(primaryWin?.climaxSec ?? startSec + (endSec - startSec) * 0.45, startSec, endSec).toFixed(2)
   );
-  const clipZones = sanitizeWatermarkZones(
-    scan.detectedWatermarkZones,
-    startSec,
-    endSec
-  );
+  const combinedZones = [...scan.detectedWatermarkZones, ...tailScan.trailingLogoZones];
+  const clipZones = sanitizeWatermarkZones(combinedZones, startSec, endSec);
 
   const editedDur = Math.max(1.2, endSec - startSec);
   const relSceneCuts = scan.sceneCutTimestampsSec
     .map((t) => Number((t - startSec).toFixed(2)))
     .filter((t) => t > 0.5 && t < editedDur - 0.5);
-  const pacingBeats = normalizePacingBeats(
+  const basePacingBeats = normalizePacingBeats(
     scan.pacingBeats,
     editedDur,
     Math.max(0, climaxSec - startSec)
   );
+  const pacingBeats = applyCustomEditInstructionsToBeats(basePacingBeats, customInstructions);
 
   const segments: ViralSegment[] = [
     {
@@ -796,7 +1053,7 @@ export async function inspectAndSliceSegmentsStep1(params: {
       startSec,
       endSec,
       climaxSec,
-      reason: `Full edited explainer (${editedDur.toFixed(1)}s, ${pacingBeats.length} pacing beats, outro trimmed ${outroTrim.toFixed(1)}s) with peak action at ${climaxSec.toFixed(1)}s`,
+      reason: `Full edited explainer (${editedDur.toFixed(1)}s, ${pacingBeats.length} pacing beats${outroTrim > 0 ? `, outro trimmed ${outroTrim.toFixed(1)}s` : ', full duration preserved'}) with peak action at ${climaxSec.toFixed(1)}s`,
       trimRange: { startSec, endSec },
       safeCropInsets: safeCrop,
       watermarkZones: clipZones,
@@ -815,8 +1072,8 @@ export async function inspectAndSliceSegmentsStep1(params: {
 
 /**
  * STEP 2 (Visual Clean & Grade):
- * Locks subject-safe edge crop + time-windowed corner delogo masks + cinema color grade,
- * and builds a timestamp-stamped 3x2 contact sheet for Step 3's single AI translation call.
+ * Locks adaptive edge crop + detected corner delogo masks + frame-measured color grade profile,
+ * and builds a timestamp-stamped contact sheet for Step 3's single AI translation call.
  */
 export async function cleanAndGradeClipsStep2(params: {
   source: SourceMediaItem;
@@ -847,7 +1104,7 @@ export async function cleanAndGradeClipsStep2(params: {
     const lockedVisualDurationSec = Number(Math.max(1, endSec - startSec).toFixed(2));
 
     const usableIntervals: TrimRange[] = [{ startSec, endSec }];
-    const delogoZones = ensureTopCornerMasks(
+    const delogoZones = resolveDetectedLogoMasks(
       seg.watermarkZones.filter((z) => z.action === 'gpu_delogo_patch'),
       lockedVisualDurationSec
     );
@@ -856,7 +1113,7 @@ export async function cleanAndGradeClipsStep2(params: {
         ? Number(Math.max(0, source.durationSec - endSec).toFixed(2))
         : 0;
 
-    const { jpegBase64, timestampsSec, framesRendered, contactSheetBytes } =
+    const { jpegBase64, timestampsSec, framesRendered, contactSheetBytes, gradeProfile } =
       await buildStampedContactSheet({
         source,
         startSec,
@@ -894,6 +1151,7 @@ export async function cleanAndGradeClipsStep2(params: {
       visualSummary: seg.visualSummary,
       sceneCutTimestampsSec: seg.sceneCutTimestampsSec ?? [],
       pacingBeats,
+      gradeProfile,
     });
   }
 

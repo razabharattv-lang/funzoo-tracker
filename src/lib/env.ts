@@ -18,7 +18,13 @@ export interface BuildRuntimeEnv {
 
 export function normalizeEnvKey(raw: unknown): string {
   if (typeof raw !== 'string') return '';
-  const trimmed = raw.trim();
+  let trimmed = raw.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    trimmed = trimmed.slice(1, -1).trim();
+  }
   if (
     !trimmed ||
     trimmed === 'undefined' ||

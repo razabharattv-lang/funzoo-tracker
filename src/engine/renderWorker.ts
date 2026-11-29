@@ -5,6 +5,7 @@ import {
   type CaptionChunk,
 } from './captionPainter';
 import type {
+  AdaptiveGradeProfile,
   AlignedWordTiming,
   OutputLanguage,
   SafeCropInsets,
@@ -26,6 +27,7 @@ interface InitMessage {
   safeCropInsets: SafeCropInsets;
   watermarkZones: WatermarkZone[];
   bumperTrimmedSec?: number;
+  gradeProfile?: AdaptiveGradeProfile;
   sampleRate: number;
   pcmSamples: ArrayBuffer;
 }
@@ -72,20 +74,25 @@ uniform vec2 u_drift; // per-beat subtle center-safe pan shift
 uniform float u_pulse; // brief dramatic transition pulse (0.0 -> 0.18)
 uniform int u_zoneCount;
 uniform vec4 u_zones[6]; // x1, y1, x2, y2 in normalized frame coords
+uniform vec4 u_gradeA; // x: shadowLift, y: exposureShift, z: contrastGain, w: saturationGain
+uniform vec4 u_gradeB; // x: sharpnessGain, y: denoiseStrength, z: vignetteStrength, w: meanLuma
 
 vec3 gradeCinema(vec3 c, vec2 uv) {
-  // Rich clean shadow detail: gentle deep-shadow lift without washing out blacks
+  // Adaptive shadow recovery: lifts dark scenes smoothly without washing out bright footage
   float rawLuma = dot(c, vec3(0.299, 0.587, 0.114));
-  float shadowLift = 0.014 * (1.0 - rawLuma) * (1.0 - rawLuma);
+  float shadowLift = u_gradeA.x * (1.0 - rawLuma) * (1.0 - rawLuma);
   c = clamp(c + vec3(shadowLift), 0.0, 1.0);
 
-  // Balanced lighting: slight brightness lift + controlled brilliance midtone clarity
-  c = clamp(c + 0.036 * c * (1.0 - c) + vec3(0.020 + u_pulse * 0.035), 0.0, 1.0);
-  c = clamp((c - 0.5) * (1.12 + u_pulse * 0.22) + 0.5, 0.0, 1.0);
+  // Adaptive exposure & midtone brilliance (bright scenes suppress midtone boost to prevent washout)
+  float brightGuard = 1.0 - smoothstep(0.55, 0.88, u_gradeB.w);
+  float midLift = 0.016 + 0.022 * brightGuard;
+  c = clamp(c + midLift * c * (1.0 - c) + vec3(u_gradeA.y + u_pulse * 0.03), 0.0, 1.0);
+  c = clamp((c - 0.5) * (u_gradeA.z + u_pulse * 0.18) + 0.5, 0.0, 1.0);
 
-  // Smooth highlight shoulder roll-off keeps bright skies, lamps, and lit faces crisp without blowing out
-  vec3 overHi = max(vec3(0.0), c - vec3(0.84));
-  c = min(c, vec3(0.84)) + overHi / (vec3(1.0) + overHi * 1.45);
+  // Smooth highlight shoulder roll-off protects bright skies, lamps, and lit faces
+  float hiKnee = mix(0.86, 0.80, smoothstep(0.58, 0.82, u_gradeB.w));
+  vec3 overHi = max(vec3(0.0), c - vec3(hiKnee));
+  c = min(c, vec3(hiKnee)) + overHi / (vec3(1.0) + overHi * 1.55);
 
   // Natural skin-safe vibrance & saturation without harsh color shifts
   float luma = dot(c, vec3(0.299, 0.587, 0.114));
@@ -93,16 +100,16 @@ vec3 gradeCinema(vec3 c, vec2 uv) {
   float minC = min(c.r, min(c.g, c.b));
   float satEst = maxC - minC;
   float skinMask = smoothstep(0.04, 0.16, c.r - c.b) * smoothstep(0.0, 0.10, c.r - c.g) * smoothstep(0.0, 0.08, c.g - c.b);
-  float satBoost = mix(1.14 + (1.0 - satEst) * 0.09, 1.06, skinMask) + u_pulse * 0.12;
+  float satBoost = mix(u_gradeA.w + (1.0 - satEst) * 0.07, min(u_gradeA.w, 1.05), skinMask) + u_pulse * 0.10;
   c = clamp(mix(vec3(luma), c, satBoost), 0.0, 1.0);
 
-  // Ultra-subtle neutral cinema polish (clean shadows, natural daylight highlights — no heavy color cast)
-  vec3 neutralPolish = vec3(0.005, 0.003, -0.002) * luma + vec3(-0.004, 0.001, 0.006) * (1.0 - luma);
+  // Subtle neutral cinema balance preserving authentic subject tones
+  vec3 neutralPolish = vec3(0.004, 0.002, -0.002) * luma + vec3(-0.003, 0.001, 0.004) * (1.0 - luma);
   c = clamp(c + neutralPolish, 0.0, 1.0);
 
-  // Gentle balanced vignette for centered subject/face focus
+  // Adaptive vignette (lighter on dark footage so edges stay clean)
   float dist = distance(uv, vec2(0.5, 0.45));
-  float vig = 1.0 - smoothstep(0.48, 0.96, dist) * (0.18 + u_pulse * 0.24);
+  float vig = 1.0 - smoothstep(0.50, 0.98, dist) * (u_gradeB.z + u_pulse * 0.18);
   return clamp(c * vig, 0.0, 1.0);
 }
 
@@ -179,14 +186,14 @@ void main() {
   float lumaDetail = dot(baseCol - blurNeighbors, vec3(0.299, 0.587, 0.114));
   float absDetail = abs(lumaDetail);
 
-  // 1) Subtle denoising on low-variance flat/shadow areas without blurring real edges
-  float denoiseBlend = (1.0 - smoothstep(0.012, 0.038, absDetail)) * (0.28 + 0.14 * (1.0 - baseLuma));
-  vec3 denoised = mix(baseCol, blurNeighbors, denoiseBlend);
+  // 1) Adaptive low-variance denoising on flat/shadow areas without softening real edges
+  float denoiseBlend = (1.0 - smoothstep(0.012, 0.038, absDetail)) * (u_gradeB.y + 0.12 * (1.0 - baseLuma));
+  vec3 denoised = mix(baseCol, blurNeighbors, clamp(denoiseBlend, 0.0, 0.52));
 
-  // 2) Controlled non-harsh sharpening: noise-cored & midtone-weighted to avoid grainy shadows or halos
-  float sharpCore = smoothstep(0.016, 0.055, absDetail);
-  float midtoneWeight = smoothstep(0.06, 0.24, baseLuma) * smoothstep(0.98, 0.82, baseLuma);
-  float clampedDetail = clamp(lumaDetail * 0.68 * sharpCore * midtoneWeight, -0.10, 0.10);
+  // 2) Adaptive noise-cored & midtone-weighted sharpening (crisp without harsh halos)
+  float sharpCore = smoothstep(0.016, 0.056, absDetail);
+  float midtoneWeight = smoothstep(0.06, 0.24, baseLuma) * smoothstep(0.98, 0.80, baseLuma);
+  float clampedDetail = clamp(lumaDetail * u_gradeB.x * sharpCore * midtoneWeight, -0.085, 0.085);
   vec3 col = clamp(denoised + vec3(clampedDetail), 0.0, 1.0);
 
   if (maskStrength > 0.01) {
@@ -264,6 +271,18 @@ let bumperTrimmedSec = 0;
 let language: OutputLanguage = 'en';
 let safeCrop: SafeCropInsets = { top: 0, bottom: 0, left: 0, right: 0 };
 let watermarkZones: WatermarkZone[] = [];
+let gradeProfile: AdaptiveGradeProfile = {
+  meanLuma: 0.48,
+  contrastStd: 0.2,
+  detailEnergy: 0.085,
+  shadowLift: 0.012,
+  exposureShift: 0.01,
+  contrastGain: 1.08,
+  saturationGain: 1.09,
+  sharpnessGain: 0.48,
+  denoiseStrength: 0.22,
+  vignetteStrength: 0.14,
+};
 let captionChunks: CaptionChunk[] = [];
 let encoderError: Error | null = null;
 let encodedVideoChunks = 0;
@@ -435,6 +454,9 @@ async function handleInit(msg: InitMessage): Promise<void> {
   language = msg.language;
   safeCrop = msg.safeCropInsets;
   watermarkZones = msg.watermarkZones;
+  if (msg.gradeProfile) {
+    gradeProfile = msg.gradeProfile;
+  }
 
   captionChunks = buildCaptionChunks(
     msg.scriptText,
@@ -578,6 +600,21 @@ async function handleFrame(msg: FrameMessage): Promise<void> {
     });
     gl.uniform4fv(gl.getUniformLocation(program, 'u_zones'), zoneFloats);
 
+    gl.uniform4f(
+      gl.getUniformLocation(program, 'u_gradeA'),
+      gradeProfile.shadowLift,
+      gradeProfile.exposureShift,
+      gradeProfile.contrastGain,
+      gradeProfile.saturationGain
+    );
+    gl.uniform4f(
+      gl.getUniformLocation(program, 'u_gradeB'),
+      gradeProfile.sharpnessGain,
+      gradeProfile.denoiseStrength,
+      gradeProfile.vignetteStrength,
+      gradeProfile.meanLuma
+    );
+
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     gl.flush();
 
@@ -591,16 +628,17 @@ async function handleFrame(msg: FrameMessage): Promise<void> {
     overlayCtx.shadowOffsetY = 0;
     overlayCtx.clearRect(0, 0, width, height);
     overlayCtx.drawImage(glCanvas, 0, 0, width, height);
-    const outroWindow = bumperTrimmedSec > 0 ? 0.45 : 0.28;
-    if (clipDurationSec - msg.timeSec < outroWindow) {
+    // Apply smooth outro finish ONLY when an actual trailing end-card/bumper was detected & trimmed
+    if (bumperTrimmedSec > 0 && clipDurationSec - msg.timeSec < 0.36) {
       const outroProg = Math.max(
         0,
-        Math.min(1, (outroWindow - (clipDurationSec - msg.timeSec)) / outroWindow)
+        Math.min(1, (0.36 - (clipDurationSec - msg.timeSec)) / 0.36)
       );
-      const fadeAlpha = outroProg * outroProg * (bumperTrimmedSec > 0 ? 0.98 : 0.85);
+      const fadeAlpha = outroProg * outroProg * 0.92;
       overlayCtx.fillStyle = `rgba(7, 11, 22, ${fadeAlpha.toFixed(3)})`;
       overlayCtx.fillRect(0, 0, width, height);
     }
+    const hasBottomMask = activeZones.some((z) => z.box[3] > 0.78);
     overlayCtx.save();
     overlayCtx.setTransform(1, 0, 0, 1, 0, 0);
     overlayCtx.globalAlpha = 1;
@@ -612,6 +650,7 @@ async function handleFrame(msg: FrameMessage): Promise<void> {
       language,
       canvasWidth: width,
       canvasHeight: height,
+      hasBottomMask,
     });
     overlayCtx.restore();
 
