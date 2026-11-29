@@ -28,7 +28,7 @@ export interface SynthesizedVoiceResult {
 }
 
 interface CachedGeminiTtsEntry {
-  audioBuffer: AudioBuffer;
+  rawBuffer: AudioBuffer;
   voiceEngine: string;
 }
 
@@ -38,10 +38,9 @@ const liveGeminiTtsCache = new Map<string, CachedGeminiTtsEntry>();
 function buildTtsCacheKey(
   cleanScript: string,
   language: OutputLanguage,
-  voiceGender: VoiceGender,
-  targetDurationSec: number
+  voiceGender: VoiceGender
 ): string {
-  return `${language}|${voiceGender}|${targetDurationSec.toFixed(1)}|${cleanScript}`;
+  return `${language}|${voiceGender}|${cleanScript}`;
 }
 
 function storeLiveTtsCache(key: string, entry: CachedGeminiTtsEntry): void {
@@ -657,42 +656,24 @@ export async function synthesizeCommandingVoiceover(params: {
 
   const voiceName = voiceGender === 'female' ? 'Kore' : 'Fenrir';
   const cleanScript = scriptText.replace(/\s+/g, ' ').trim();
-  const ttsCacheKey = buildTtsCacheKey(
-    cleanScript,
-    language,
-    voiceGender,
-    targetDurationSec
-  );
+  const ttsCacheKey = buildTtsCacheKey(cleanScript, language, voiceGender);
   const cachedTts = liveGeminiTtsCache.get(ttsCacheKey);
-  if (cachedTts) {
-    onStatus?.('Reusing verified Gemini voiceover for unchanged script (0 extra TTS calls)...');
-    const pcmSamples = new Float32Array(cachedTts.audioBuffer.getChannelData(0));
-    const alignedDurSec = Math.max(1.5, cachedTts.audioBuffer.duration || targetDurationSec);
-    verifyAudiblePcmSamples(pcmSamples, alignedDurSec);
-    const wordTimings = alignCaptionsOffline({
-      audioBuffer: cachedTts.audioBuffer,
-      scriptText,
-      beats,
-      language,
-      targetDurationSec: alignedDurSec,
-    });
-    return {
-      audioBuffer: cachedTts.audioBuffer,
-      pcmSamples,
-      sampleRate: cachedTts.audioBuffer.sampleRate,
-      durationSec: Number(alignedDurSec.toFixed(2)),
-      voiceEngine: cachedTts.voiceEngine,
-      voiceSource: 'Gemini-TTS',
-      wordTimings,
-    };
-  }
-
-  const health = await probeStudioApiHealth();
-  const staticEnv = getBuildRuntimeEnv();
 
   let rawBuffer: AudioBuffer | null = null;
   let voiceEngine = '';
   let voiceSource: VoiceConnectionStatus = 'Studio-Audio';
+
+  if (cachedTts) {
+    onStatus?.(
+      'Reusing cached Gemini voiceover & re-fitting locally to visual timing (0 extra API calls)...'
+    );
+    rawBuffer = cachedTts.rawBuffer;
+    voiceEngine = cachedTts.voiceEngine;
+    voiceSource = 'Gemini-TTS';
+  }
+
+  const health = rawBuffer ? null : await probeStudioApiHealth();
+  const staticEnv = getBuildRuntimeEnv();
 
   const styleDesc =
     language === 'hi'
@@ -705,7 +686,7 @@ export async function synthesizeCommandingVoiceover(params: {
 
   const quotaAlreadyTripped = isRunQuotaExhausted();
 
-  if (health.geminiConfigured && !quotaAlreadyTripped) {
+  if (!rawBuffer && health?.geminiConfigured && !quotaAlreadyTripped) {
     const voiceLabel = voiceGender === 'female' ? 'Female (Kore)' : 'Male (Fenrir)';
     let lastFailReason = '';
 
@@ -839,11 +820,18 @@ export async function synthesizeCommandingVoiceover(params: {
       if (signal?.aborted) throw err;
       voiceEngine = 'Studio Cinema Audio (Gemini TTS Timeout / Offline Fallback)';
     }
-  } else if (quotaAlreadyTripped) {
+  } else if (!rawBuffer && quotaAlreadyTripped) {
     voiceEngine = 'Studio Cinema Audio (Skipped TTS to protect daily API quota)';
-  } else {
+  } else if (!rawBuffer) {
     const primaryTtsModel = PIPELINE_15_WORKER_MODELS.step4[0];
     voiceEngine = `Studio Cinema Audio (fallback for ${primaryTtsModel})`;
+  }
+
+  if (rawBuffer && voiceSource === 'Gemini-TTS' && !cachedTts) {
+    storeLiveTtsCache(ttsCacheKey, {
+      rawBuffer,
+      voiceEngine,
+    });
   }
 
   let masteredBuffer: AudioBuffer | null = null;
@@ -862,12 +850,6 @@ export async function synthesizeCommandingVoiceover(params: {
       });
     } catch {
       masteredBuffer = rawBuffer;
-    }
-    if (masteredBuffer && voiceSource === 'Gemini-TTS') {
-      storeLiveTtsCache(ttsCacheKey, {
-        audioBuffer: masteredBuffer,
-        voiceEngine,
-      });
     }
   }
 

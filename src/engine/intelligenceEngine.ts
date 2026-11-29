@@ -47,6 +47,7 @@ const liveClipSeoCache = new Map<string, CachedLiveSeoEntry>();
 function buildClipSeoCacheKey(params: {
   clip: PreparedVisualClip;
   sourceLabel: string;
+  sourceFingerprint?: string;
   language: OutputLanguage;
   enableTranslate: boolean;
   aiEngine: AiEnginePreference;
@@ -54,17 +55,18 @@ function buildClipSeoCacheKey(params: {
 }): string {
   const sheet = params.clip.stampedContactSheetJpeg || '';
   const mid = Math.floor(sheet.length / 2);
-  const sheetSig = `${sheet.length}:${sheet.slice(0, 48)}:${sheet.slice(mid, mid + 48)}:${sheet.slice(-48)}`;
+  const clipIdentity = params.sourceFingerprint
+    ? params.sourceFingerprint
+    : `${sheet.length}:${sheet.slice(0, 48)}:${sheet.slice(mid, mid + 48)}:${sheet.slice(-48)}`;
   return [
     params.clip.clipIndex,
     params.clip.totalClips,
-    params.clip.lockedVisualDurationSec.toFixed(2),
     params.sourceLabel.trim(),
     params.language,
     params.enableTranslate ? 'tr1' : 'tr0',
     params.aiEngine,
     params.customAngle.trim(),
-    sheetSig,
+    clipIdentity,
   ].join('|');
 }
 
@@ -99,19 +101,21 @@ const sourceTranscriptCache = new Map<string, ExtractedTranscriptResult>();
 function buildTranscriptCacheKey(params: {
   clip: PreparedVisualClip;
   sourceLabel: string;
+  sourceFingerprint?: string;
   customAngle: string;
   allowNvidia: boolean;
 }): string {
   const sheet = params.clip.stampedContactSheetJpeg || '';
   const mid = Math.floor(sheet.length / 2);
-  const sheetSig = `${sheet.length}:${sheet.slice(0, 48)}:${sheet.slice(mid, mid + 48)}:${sheet.slice(-48)}`;
+  const clipIdentity = params.sourceFingerprint
+    ? params.sourceFingerprint
+    : `${sheet.length}:${sheet.slice(0, 48)}:${sheet.slice(mid, mid + 48)}:${sheet.slice(-48)}`;
   return [
     params.clip.clipIndex,
-    params.clip.lockedVisualDurationSec.toFixed(2),
     params.sourceLabel.trim(),
     params.customAngle.trim(),
     params.allowNvidia ? 'nv1' : 'nv0',
-    sheetSig,
+    clipIdentity,
   ].join('|');
 }
 
@@ -132,6 +136,7 @@ function storeTranscriptCache(key: string, value: ExtractedTranscriptResult): vo
 export async function extractSourceTranscriptStep2(params: {
   clip: PreparedVisualClip;
   sourceLabel: string;
+  sourceFingerprint?: string;
   aiEngine: AiEnginePreference;
   customAngle: string;
   signal?: AbortSignal;
@@ -141,6 +146,7 @@ export async function extractSourceTranscriptStep2(params: {
   const {
     clip,
     sourceLabel,
+    sourceFingerprint,
     aiEngine,
     customAngle,
     signal,
@@ -158,6 +164,7 @@ export async function extractSourceTranscriptStep2(params: {
   const tCacheKey = buildTranscriptCacheKey({
     clip,
     sourceLabel,
+    sourceFingerprint,
     customAngle,
     allowNvidia,
   });
@@ -682,6 +689,7 @@ function customizeSeoWithNicheYouTubeTrends(params: {
 export async function translateClipAndBuildSeoStep3(params: {
   clip: PreparedVisualClip;
   sourceLabel: string;
+  sourceFingerprint?: string;
   language: OutputLanguage;
   enableTranslate?: boolean;
   aiEngine: AiEnginePreference;
@@ -696,6 +704,7 @@ export async function translateClipAndBuildSeoStep3(params: {
   const {
     clip,
     sourceLabel,
+    sourceFingerprint,
     language: requestedLanguage,
     enableTranslate = true,
     aiEngine,
@@ -712,6 +721,7 @@ export async function translateClipAndBuildSeoStep3(params: {
   const cacheKey = buildClipSeoCacheKey({
     clip,
     sourceLabel,
+    sourceFingerprint,
     language,
     enableTranslate,
     aiEngine,
@@ -745,6 +755,7 @@ export async function translateClipAndBuildSeoStep3(params: {
     (await extractSourceTranscriptStep2({
       clip,
       sourceLabel,
+      sourceFingerprint,
       aiEngine,
       customAngle,
       signal,

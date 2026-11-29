@@ -596,6 +596,7 @@ export function App() {
         : controls.customAngle;
       const effectiveOutputLang = controls.enableTranslate ? controls.language : 'en';
 
+      const sourceFingerprint = `${activeSource.label}|${activeSource.sizeBytes}|${activeSource.durationSec.toFixed(2)}|${activeSource.width}x${activeSource.height}`;
       let sharedNicheTrends: YouTubeTrendVideo[] = [];
       const clipMetadataList: TrendMetadata[] = [];
       let transcriptSummaryTag = 'Local';
@@ -609,6 +610,7 @@ export function App() {
         const extractedTranscript = await extractSourceTranscriptStep2({
           clip,
           sourceLabel: effectiveSourceLabel,
+          sourceFingerprint,
           aiEngine: controls.aiEngine,
           customAngle: effectiveCustomAngle,
           signal,
@@ -627,6 +629,7 @@ export function App() {
         const meta = await translateClipAndBuildSeoStep3({
           clip,
           sourceLabel: effectiveSourceLabel,
+          sourceFingerprint,
           language: controls.language,
           enableTranslate: controls.enableTranslate,
           aiEngine: controls.aiEngine,
