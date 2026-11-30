@@ -7,6 +7,7 @@ import type {
   PreparedVisualClip,
   SafeCropInsets,
   SourceMediaItem,
+  SubjectFocusPoint,
   TrimRange,
   ViralSegment,
   WatermarkZone,
@@ -350,6 +351,113 @@ async function seekVideo(video: HTMLVideoElement, timeSec: number): Promise<void
 }
 
 /**
+ * Lightweight browser-native WebAudio Speech-Activity Detection (VAD, 0 API quota):
+ * Decodes source audio locally (capped at <= 28MB blobs for mobile RAM safety) and scans
+ * 25ms RMS windows against an adaptive noise floor to measure leading & trailing silence.
+ */
+async function detectAudioDeadAirBounds(
+  source: SourceMediaItem,
+  totalDur: number
+): Promise<{ leadingSilenceSec: number; trailingSilenceSec: number; hasAudio: boolean }> {
+  if (
+    totalDur < 4 ||
+    typeof window === 'undefined' ||
+    !source.blob ||
+    source.blob.size === 0 ||
+    source.blob.size > 28 * 1024 * 1024
+  ) {
+    return { leadingSilenceSec: 0, trailingSilenceSec: 0, hasAudio: false };
+  }
+
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) {
+    return { leadingSilenceSec: 0, trailingSilenceSec: 0, hasAudio: false };
+  }
+
+  let ctx: AudioContext | null = null;
+  try {
+    const rawBuf = await source.blob.arrayBuffer();
+    ctx = new AudioCtx();
+    const decoded = await Promise.race<AudioBuffer | null>([
+      ctx.decodeAudioData(rawBuf.slice(0)),
+      new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 3500)),
+    ]);
+    if (!decoded || decoded.length < 256 || decoded.sampleRate <= 0) {
+      return { leadingSilenceSec: 0, trailingSilenceSec: 0, hasAudio: false };
+    }
+
+    const ch = decoded.getChannelData(0);
+    const sr = decoded.sampleRate;
+    const winSamples = Math.max(128, Math.floor(sr * 0.025));
+    const totalWins = Math.floor(ch.length / winSamples);
+    if (totalWins < 16) {
+      return { leadingSilenceSec: 0, trailingSilenceSec: 0, hasAudio: false };
+    }
+
+    const rmsList = new Float32Array(totalWins);
+    let peakRms = 0;
+    let sumRms = 0;
+    for (let w = 0; w < totalWins; w++) {
+      const start = w * winSamples;
+      const end = Math.min(ch.length, start + winSamples);
+      let sq = 0;
+      for (let i = start; i < end; i += 2) {
+        const v = ch[i];
+        sq += v * v;
+      }
+      const rms = Math.sqrt(sq / Math.max(1, Math.ceil((end - start) / 2)));
+      rmsList[w] = rms;
+      sumRms += rms;
+      if (rms > peakRms) peakRms = rms;
+    }
+
+    if (peakRms < 0.005) {
+      return { leadingSilenceSec: 0, trailingSilenceSec: 0, hasAudio: false };
+    }
+
+    const meanRms = sumRms / totalWins;
+    const speechFloor = Math.max(0.012, Math.min(peakRms * 0.14, meanRms * 0.35));
+
+    // Require 2 consecutive active windows (50ms) so single clicks don't fool VAD
+    let firstActiveWin = 0;
+    for (let w = 0; w < totalWins - 1; w++) {
+      if (rmsList[w] >= speechFloor && rmsList[w + 1] >= speechFloor * 0.8) {
+        firstActiveWin = w;
+        break;
+      }
+    }
+    let lastActiveWin = totalWins - 1;
+    for (let w = totalWins - 1; w >= 1; w--) {
+      if (rmsList[w] >= speechFloor && rmsList[w - 1] >= speechFloor * 0.8) {
+        lastActiveWin = w;
+        break;
+      }
+    }
+
+    const winSec = winSamples / sr;
+    const leadingRaw = Math.max(0, firstActiveWin * winSec - 0.08);
+    const trailingRaw = Math.max(0, (totalWins - 1 - lastActiveWin) * winSec - 0.12);
+    return {
+      leadingSilenceSec: Number(clamp(leadingRaw, 0, 0.85).toFixed(2)),
+      trailingSilenceSec: Number(clamp(trailingRaw, 0, 2.4).toFixed(2)),
+      hasAudio: true,
+    };
+  } catch {
+    return { leadingSilenceSec: 0, trailingSilenceSec: 0, hasAudio: false };
+  } finally {
+    if (ctx) {
+      try {
+        await ctx.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+/**
  * Conservatively detects dark/blank or frozen intro dead-air (up to 0.85s) at the start
  * of clips >= 6s so videos hook immediately without truncating real visual action.
  */
@@ -685,6 +793,7 @@ async function buildStampedContactSheet(params: {
   framesRendered: number;
   contactSheetBytes: number;
   gradeProfile: AdaptiveGradeProfile;
+  subjectFocus: SubjectFocusPoint;
 }> {
   const { source, startSec, endSec, crop } = params;
   const clipDur = Math.max(1, endSec - startSec);
@@ -778,16 +887,179 @@ async function buildStampedContactSheet(params: {
     const sh = Math.max(16, Math.round(vh * (1 - crop.top - crop.bottom)));
     const srcAspect = sw / Math.max(1, sh);
     const dstAspect = tileW / tileH;
+
+    // Optional browser-native Shape Detection FaceDetector (0 downloads, 0 API quota)
+    const NativeFaceDetector = (
+      window as unknown as {
+        FaceDetector?: new (opts?: { fastMode?: boolean; maxDetectedFaces?: number }) => {
+          detect: (
+            src: CanvasImageSource
+          ) => Promise<{ boundingBox: { x: number; y: number; width: number; height: number } }[]>;
+        };
+      }
+    ).FaceDetector;
+    const faceDetector = NativeFaceDetector
+      ? (() => {
+          try {
+            return new NativeFaceDetector({ fastMode: true, maxDetectedFaces: 2 });
+          } catch {
+            return null;
+          }
+        })()
+      : null;
+
+    // Lightweight 64x64 full-source tracker for MediaPipe-style face/speaker + mouth motion region tracking
+    const trackW = 64;
+    const trackH = 64;
+    const trackCanvas = document.createElement('canvas');
+    trackCanvas.width = trackW;
+    trackCanvas.height = trackH;
+    const trackCtx = trackCanvas.getContext('2d', { willReadFrequently: true });
+
+    let prevTrackPx: Uint8ClampedArray | null = null;
+    let focusWeightedX = 0;
+    let focusWeightedY = 0;
+    let focusTotalWeight = 0;
+    let usedNativeFaceDetector = false;
+
+    // Pass 1 (lightweight probe on 5 evenly spaced frames) resolves active speaker/face anchor BEFORE cropping tiles
+    const probeIndices = Array.from(
+      new Set([
+        0,
+        Math.floor(totalTiles * 0.25),
+        Math.floor(totalTiles * 0.5),
+        Math.floor(totalTiles * 0.75),
+        Math.max(0, totalTiles - 1),
+      ])
+    ).filter((idx) => idx >= 0 && idx < totalTiles);
+
+    for (const pi of probeIndices) {
+      const absSec = startSec + timestampsSec[pi];
+      await seekVideo(video, absSec);
+      if (video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) continue;
+
+      if (faceDetector) {
+        try {
+          const faces = await faceDetector.detect(video);
+          if (faces && faces.length > 0) {
+            // Prioritize the largest / most prominent face
+            const primary = faces.reduce((best, f) =>
+              f.boundingBox.width * f.boundingBox.height >
+              best.boundingBox.width * best.boundingBox.height
+                ? f
+                : best
+            );
+            const fx = clamp((primary.boundingBox.x + primary.boundingBox.width * 0.5 - sx) / Math.max(1, sw), 0.15, 0.85);
+            const fy = clamp((primary.boundingBox.y + primary.boundingBox.height * 0.45 - sy) / Math.max(1, sh), 0.2, 0.65);
+            const areaWeight = clamp((primary.boundingBox.width * primary.boundingBox.height) / Math.max(1, sw * sh) * 28, 1.2, 4.0);
+            focusWeightedX += fx * areaWeight;
+            focusWeightedY += fy * areaWeight;
+            focusTotalWeight += areaWeight;
+            usedNativeFaceDetector = true;
+            continue;
+          }
+        } catch {
+          // Fall through cleanly to deterministic skin + mouth-motion speaker tracker
+        }
+      }
+
+      if (trackCtx) {
+        try {
+          trackCtx.drawImage(video, sx, sy, sw, sh, 0, 0, trackW, trackH);
+          const px = trackCtx.getImageData(0, 0, trackW, trackH).data;
+          let frameWx = 0;
+          let frameWy = 0;
+          let frameW = 0;
+          // Scan inner face/speaker envelope (x: 10%..90%, y: 8%..76%) combining YCbCr skin-tone + facial edge + mouth motion
+          for (let y = 5; y < 49; y++) {
+            const normY = y / trackH;
+            // Upper-center portrait prior favors face/mouth regions over torso/background
+            const yPrior = normY >= 0.14 && normY <= 0.62 ? 1.35 : 0.72;
+            for (let x = 6; x < 58; x++) {
+              const p = (y * trackW + x) * 4;
+              const r = px[p];
+              const g = px[p + 1];
+              const b = px[p + 2];
+              const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
+              const cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
+              const isSkin =
+                r > 60 &&
+                g > 35 &&
+                b > 20 &&
+                r > g &&
+                r > b &&
+                cb >= 77 &&
+                cb <= 127 &&
+                cr >= 133 &&
+                cr <= 173;
+
+              const pr = p + 4;
+              const edge =
+                (Math.abs(r - px[pr]) + Math.abs(g - px[pr + 1]) + Math.abs(b - px[pr + 2])) / 765;
+              let motion = 0;
+              if (prevTrackPx) {
+                motion =
+                  (Math.abs(r - prevTrackPx[p]) +
+                    Math.abs(g - prevTrackPx[p + 1]) +
+                    Math.abs(b - prevTrackPx[p + 2])) /
+                  765;
+              }
+
+              // Active speaker/mouth region has skin + local detail + localized temporal motion
+              let score = 0;
+              if (isSkin) {
+                score = (0.9 + edge * 1.4 + motion * 2.2) * yPrior;
+              } else if (edge > 0.12 && motion > 0.06) {
+                score = (edge * 0.5 + motion * 1.1) * yPrior;
+              }
+              if (score > 0.12) {
+                frameWx += (x / trackW) * score;
+                frameWy += normY * score;
+                frameW += score;
+              }
+            }
+          }
+          prevTrackPx = new Uint8ClampedArray(px);
+          if (frameW > 22) {
+            const conf = clamp(frameW / 180, 0.25, 1.0);
+            focusWeightedX += (frameWx / frameW) * conf;
+            focusWeightedY += (frameWy / frameW) * conf;
+            focusTotalWeight += conf;
+          }
+        } catch {
+          // Ignore single frame tracking failure
+        }
+      }
+    }
+
+    const focusConfidence = Number(clamp(focusTotalWeight / Math.max(1, probeIndices.length), 0, 1).toFixed(3));
+    const rawFocusX = focusTotalWeight > 0 ? focusWeightedX / focusTotalWeight : 0.5;
+    const rawFocusY = focusTotalWeight > 0 ? focusWeightedY / focusTotalWeight : 0.45;
+    // Blend gently toward center when confidence is low so wide B-roll stays balanced
+    const blend = clamp(focusConfidence * 1.15, 0, 1);
+    const subjectFocus: SubjectFocusPoint = {
+      x: Number(clamp(0.5 + (rawFocusX - 0.5) * blend, 0.24, 0.76).toFixed(4)),
+      y: Number(clamp(0.45 + (rawFocusY - 0.45) * blend * 0.75, 0.3, 0.52).toFixed(4)),
+      confidence: focusConfidence,
+      method: usedNativeFaceDetector
+        ? 'face_detector'
+        : focusConfidence >= 0.22
+        ? 'speaker_region'
+        : 'center',
+    };
+
     let coverSx = sx;
     let coverSy = sy;
     let coverSw = sw;
     let coverSh = sh;
     if (srcAspect > dstAspect) {
       coverSw = Math.round(sh * dstAspect);
-      coverSx = sx + Math.round((sw - coverSw) / 2);
+      const targetCx = sx + Math.round(sw * subjectFocus.x);
+      coverSx = clamp(targetCx - Math.round(coverSw / 2), sx, sx + sw - coverSw);
     } else {
       coverSh = Math.round(sw / dstAspect);
-      coverSy = sy + Math.round((sh - coverSh) * 0.45);
+      const targetCy = sy + Math.round(sh * subjectFocus.y);
+      coverSy = clamp(targetCy - Math.round(coverSh / 2), sy, sy + sh - coverSh);
     }
 
     let framesRendered = 0;
@@ -916,7 +1188,14 @@ async function buildStampedContactSheet(params: {
         'Step 2 generated an empty contact sheet JPEG. Please re-upload a standard MP4 or WebM video.'
       );
     }
-    return { jpegBase64, timestampsSec, framesRendered, contactSheetBytes, gradeProfile };
+    return {
+      jpegBase64,
+      timestampsSec,
+      framesRendered,
+      contactSheetBytes,
+      gradeProfile,
+      subjectFocus,
+    };
   } finally {
     video.onloadeddata = null;
     video.oncanplay = null;
@@ -1007,14 +1286,29 @@ export async function inspectAndSliceSegmentsStep1(params: {
     lowerInstr
   );
 
-  // Signal-driven outro & trailing corner logo detection: trim ONLY when an actual end-card/bumper is detected
-  const tailScan = await detectTrailingOutroAndLogos(source, totalDur);
+  // Signal-driven outro & trailing corner logo detection + WebAudio VAD silence check (0 API quota)
+  const [tailScan, audioVad] = await Promise.all([
+    detectTrailingOutroAndLogos(source, totalDur),
+    forceKeepFullEnd
+      ? Promise.resolve({ leadingSilenceSec: 0, trailingSilenceSec: 0, hasAudio: false })
+      : detectAudioDeadAirBounds(source, totalDur),
+  ]);
   const corroboratedBumperTrim = forceKeepFullEnd
     ? 0
     : tailScan.outroTrimSec > 0
     ? tailScan.outroTrimSec
     : scan.hasOutroBumper && totalDur >= 6
-    ? Number(Math.min(1.4, totalDur * 0.14).toFixed(2))
+    ? Number(
+        Math.min(
+          1.8,
+          Math.max(
+            Math.min(1.4, totalDur * 0.14),
+            audioVad.hasAudio ? audioVad.trailingSilenceSec : 0
+          )
+        ).toFixed(2)
+      )
+    : audioVad.hasAudio && audioVad.trailingSilenceSec >= 0.65 && totalDur >= 8
+    ? Number(Math.min(1.4, audioVad.trailingSilenceSec * 0.8).toFixed(2))
     : 0;
   const outroTrim = Number(
     clamp(corroboratedBumperTrim, 0, Math.min(2.65, Math.max(0, totalDur - 2.0))).toFixed(2)
@@ -1022,12 +1316,16 @@ export async function inspectAndSliceSegmentsStep1(params: {
   const usableEnd = Number(Math.max(1.5, totalDur - outroTrim).toFixed(2));
   const safeCrop = clampSafeCrop(scan.suggestedSafeCropInsets);
 
-  // Preserve full clip duration while trimming only genuine dark/blank intro dead-air (capped at 0.85s)
+  // Preserve full clip duration while trimming genuine visual/audio intro dead-air (capped at 0.85s)
   const primaryWin = scan.highActionWindows[0];
   const detectedIntroDeadAir = forceKeepFullEnd
     ? 0
     : await detectLeadingDeadAirSec(source, totalDur);
-  const rawStartSec = Math.max(primaryWin?.startSec ?? 0, detectedIntroDeadAir);
+  const audioIntroTrim =
+    !forceKeepFullEnd && audioVad.hasAudio && totalDur >= 6 && audioVad.leadingSilenceSec >= 0.25
+      ? Math.min(0.75, audioVad.leadingSilenceSec)
+      : 0;
+  const rawStartSec = Math.max(primaryWin?.startSec ?? 0, detectedIntroDeadAir, audioIntroTrim);
   const startSec = Number(clamp(rawStartSec, 0, Math.max(0, usableEnd - 1.2)).toFixed(2));
   const endSec = Number(clamp(usableEnd, startSec + 1.2, totalDur).toFixed(2));
   const climaxSec = Number(
@@ -1113,13 +1411,19 @@ export async function cleanAndGradeClipsStep2(params: {
         ? Number(Math.max(0, source.durationSec - endSec).toFixed(2))
         : 0;
 
-    const { jpegBase64, timestampsSec, framesRendered, contactSheetBytes, gradeProfile } =
-      await buildStampedContactSheet({
-        source,
-        startSec,
-        endSec,
-        crop: safeCrop,
-      });
+    const {
+      jpegBase64,
+      timestampsSec,
+      framesRendered,
+      contactSheetBytes,
+      gradeProfile,
+      subjectFocus,
+    } = await buildStampedContactSheet({
+      source,
+      startSec,
+      endSec,
+      crop: safeCrop,
+    });
 
     const relClimaxSec = Number(clamp(seg.climaxSec - startSec, 0, lockedVisualDurationSec).toFixed(2));
     const pacingBeats = normalizePacingBeats(
@@ -1152,6 +1456,7 @@ export async function cleanAndGradeClipsStep2(params: {
       sceneCutTimestampsSec: seg.sceneCutTimestampsSec ?? [],
       pacingBeats,
       gradeProfile,
+      subjectFocus,
     });
   }
 

@@ -10,6 +10,7 @@ import type {
   OutputLanguage,
   SafeCropInsets,
   ScriptBeat,
+  SubjectFocusPoint,
   WatermarkZone,
 } from '../types/studio';
 
@@ -28,6 +29,7 @@ interface InitMessage {
   watermarkZones: WatermarkZone[];
   bumperTrimmedSec?: number;
   gradeProfile?: AdaptiveGradeProfile;
+  subjectFocus?: SubjectFocusPoint;
   sampleRate: number;
   pcmSamples: ArrayBuffer;
 }
@@ -76,6 +78,7 @@ uniform int u_zoneCount;
 uniform vec4 u_zones[6]; // x1, y1, x2, y2 in normalized frame coords
 uniform vec4 u_gradeA; // x: shadowLift, y: exposureShift, z: contrastGain, w: saturationGain
 uniform vec4 u_gradeB; // x: sharpnessGain, y: denoiseStrength, z: vignetteStrength, w: meanLuma
+uniform vec2 u_focus; // tracked face/speaker focus anchor (x, y) in normalized source coords
 
 vec3 gradeCinema(vec3 c, vec2 uv) {
   // Adaptive shadow recovery: lifts dark scenes smoothly without washing out bright footage
@@ -123,23 +126,29 @@ void main() {
   float srcAspect = effSrcW / max(1.0, effSrcH);
   float dstAspect = u_dstSize.x / max(1.0, u_dstSize.y);
 
+  vec2 focus = clamp(u_focus, vec2(0.22, 0.28), vec2(0.78, 0.56));
   vec2 uv = v_uv;
   if (srcAspect > dstAspect) {
     float scale = dstAspect / srcAspect;
-    uv.x = (uv.x - 0.5) * scale + 0.5;
+    float halfW = 0.5 * scale;
+    float cx = clamp(focus.x, halfW, 1.0 - halfW);
+    uv.x = (uv.x - 0.5) * scale + cx;
   } else {
     float scale = srcAspect / dstAspect;
-    // Upper-center headroom bias (0.455) keeps faces centered well above lower captions
-    uv.y = (uv.y - 0.5) * scale + 0.455;
+    float halfH = 0.5 * scale;
+    // Upper-center headroom bias guided by tracked face/speaker vertical focus
+    float cy = clamp(focus.y, halfH, 1.0 - halfH);
+    uv.y = (uv.y - 0.5) * scale + cy;
   }
 
-  // Per-beat dynamic zoom & center-safe framing drift (clamped strictly to protect faces)
+  // Per-beat dynamic zoom & center-safe framing drift anchored on tracked speaker/face
   float tSmooth = smoothstep(0.0, 1.0, clamp(u_timeFrac, 0.0, 1.0));
   float zoom = (u_zoom > 0.5) ? clamp(u_zoom, 1.02, 1.14) : (1.04 + 0.06 * tSmooth);
   vec2 drift = (u_zoom > 0.5)
     ? clamp(u_drift, vec2(-0.010, -0.008), vec2(0.010, 0.006))
     : vec2((tSmooth - 0.5) * 0.007, (tSmooth - 0.5) * 0.006);
-  uv = clamp((uv - vec2(0.5, 0.45)) / zoom + vec2(0.5, 0.45) + drift, vec2(0.002), vec2(0.998));
+  vec2 zoomPivot = vec2(0.5, clamp(focus.y, 0.36, 0.48));
+  uv = clamp((uv - zoomPivot) / zoom + zoomPivot + drift, vec2(0.002), vec2(0.998));
 
   vec2 srcUv = vec2(
     u_crop.x + uv.x * cropW,
@@ -282,6 +291,12 @@ let gradeProfile: AdaptiveGradeProfile = {
   sharpnessGain: 0.48,
   denoiseStrength: 0.22,
   vignetteStrength: 0.14,
+};
+let subjectFocus: SubjectFocusPoint = {
+  x: 0.5,
+  y: 0.45,
+  confidence: 0,
+  method: 'center',
 };
 let captionChunks: CaptionChunk[] = [];
 let encoderError: Error | null = null;
@@ -457,6 +472,12 @@ async function handleInit(msg: InitMessage): Promise<void> {
   if (msg.gradeProfile) {
     gradeProfile = msg.gradeProfile;
   }
+  subjectFocus = msg.subjectFocus ?? {
+    x: 0.5,
+    y: 0.45,
+    confidence: 0,
+    method: 'center',
+  };
 
   captionChunks = buildCaptionChunks(
     msg.scriptText,
@@ -614,6 +635,11 @@ async function handleFrame(msg: FrameMessage): Promise<void> {
       gradeProfile.vignetteStrength,
       gradeProfile.meanLuma
     );
+    gl.uniform2f(
+      gl.getUniformLocation(program, 'u_focus'),
+      subjectFocus.x,
+      subjectFocus.y
+    );
 
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     gl.flush();
@@ -651,6 +677,7 @@ async function handleFrame(msg: FrameMessage): Promise<void> {
       canvasWidth: width,
       canvasHeight: height,
       hasBottomMask,
+      subjectFocusY: subjectFocus.y,
     });
     overlayCtx.restore();
 

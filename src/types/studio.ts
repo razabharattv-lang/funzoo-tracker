@@ -165,6 +165,13 @@ export interface AdaptiveGradeProfile {
   vignetteStrength: number;
 }
 
+export interface SubjectFocusPoint {
+  x: number;
+  y: number;
+  confidence: number;
+  method: 'face_detector' | 'speaker_region' | 'center';
+}
+
 export interface PreparedVisualClip {
   clipIndex: number;
   totalClips: number;
@@ -189,6 +196,7 @@ export interface PreparedVisualClip {
   sceneCutTimestampsSec?: number[];
   pacingBeats?: PacingBeat[];
   gradeProfile?: AdaptiveGradeProfile;
+  subjectFocus?: SubjectFocusPoint;
 }
 
 export interface YouTubeTrendVideo {

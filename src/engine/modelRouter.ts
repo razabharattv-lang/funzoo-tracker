@@ -436,7 +436,8 @@ export async function runSingleClipAiRequest(params: {
     runQuotaState.llmCallsMade += 1;
 
     if (!health.backendAvailable && staticEnv.geminiApiKey) {
-      const staticModelId = 'gemini-4-hydrogen';
+      const staticModels = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite', 'gemini-2.5-flash'];
+      let usedStaticModel = staticModels[0];
       try {
         const parts: Record<string, unknown>[] = [{ text: userPrompt }];
         if (imageBase64Jpeg) {
@@ -445,24 +446,31 @@ export async function runSingleClipAiRequest(params: {
           });
         }
 
-        const resp = await fetchWithTransientRetry(
-          `https://generativelanguage.googleapis.com/v1beta/models/${staticModelId}:generateContent?key=${encodeURIComponent(
-            staticEnv.geminiApiKey
-          )}`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            signal,
-            body: JSON.stringify({
-              systemInstruction: { parts: [{ text: systemPrompt }] },
-              contents: [{ role: 'user', parts }],
-              generationConfig: {
-                responseMimeType: 'application/json',
-              },
-            }),
-          },
-          28000
-        );
+        const callStaticJson = (modelId: string) =>
+          fetchWithTransientRetry(
+            `https://generativelanguage.googleapis.com/v1beta/models/${modelId}:generateContent?key=${encodeURIComponent(
+              staticEnv.geminiApiKey
+            )}`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              signal,
+              body: JSON.stringify({
+                systemInstruction: { parts: [{ text: systemPrompt }] },
+                contents: [{ role: 'user', parts }],
+                generationConfig: {
+                  responseMimeType: 'application/json',
+                },
+              }),
+            },
+            28000
+          );
+
+        let resp = await callStaticJson(usedStaticModel);
+        for (let i = 1; i < staticModels.length && resp.status === 404 && !signal?.aborted; i++) {
+          usedStaticModel = staticModels[i];
+          resp = await callStaticJson(usedStaticModel);
+        }
 
         if (!resp.ok) {
           const errText = await resp.text().catch(() => '');
@@ -472,7 +480,7 @@ export async function runSingleClipAiRequest(params: {
           }
           return {
             rawText: '',
-            modelUsed: staticModelId,
+            modelUsed: usedStaticModel,
             provider: 'gemini',
             quotaExhausted: quota,
             callsMade: runQuotaState.llmCallsMade,
@@ -491,7 +499,7 @@ export async function runSingleClipAiRequest(params: {
             .join('') ?? '';
         return {
           rawText,
-          modelUsed: staticModelId,
+          modelUsed: usedStaticModel,
           provider: 'gemini',
           callsMade: runQuotaState.llmCallsMade,
         };
@@ -500,11 +508,11 @@ export async function runSingleClipAiRequest(params: {
         const timedOut = (err as Error).name === 'AbortError';
         return {
           rawText: '',
-          modelUsed: staticModelId,
+          modelUsed: usedStaticModel,
           provider: 'gemini',
           callsMade: runQuotaState.llmCallsMade,
           errorReason: timedOut
-            ? 'Gemini request timed out (25s)'
+            ? 'Gemini request timed out (28s)'
             : 'Gemini network unreachable',
         };
       }

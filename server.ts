@@ -12,11 +12,17 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PRODUCTION = process.env.NODE_ENV === 'production';
 
-const GEMINI_PRIMARY_JSON_MODEL = 'gemini-4-hydrogen';
-const GEMINI_FALLBACK_JSON_MODEL = 'gemini-3.1-flash-lite';
+const GEMINI_JSON_MODELS = [
+  'gemini-4-hydrogen',
+  'gemini-3.1-flash-lite',
+  'gemini-2.5-flash',
+] as const;
 
-const GEMINI_PRIMARY_TTS_MODEL = 'gemini-3.8-flash-tts';
-const GEMINI_FALLBACK_TTS_MODEL = 'gemini-3.8-flash-lite-tts';
+const GEMINI_TTS_MODELS = [
+  { id: 'gemini-3.8-flash-tts', useSpeechMetadata: true },
+  { id: 'gemini-3.8-flash-lite-tts', useSpeechMetadata: true },
+  { id: 'gemini-2.5-flash-preview-tts', useSpeechMetadata: false },
+] as const;
 
 const ALLOWED_NVIDIA_MODELS = new Set([
   // Step 1 (Fetch & Clip)
@@ -194,25 +200,20 @@ async function startServer(): Promise<void> {
         return { parsed, modelUsed: model };
       };
 
-      try {
-        const out = await callModel(GEMINI_PRIMARY_JSON_MODEL);
-        res.json(out);
-        return;
-      } catch (err) {
-        const info = extractErrorInfo(err);
-        // Never retry 429 quota or auth errors; only resolve 404 model alias once
-        if (info.status === 404) {
-          try {
-            const fallbackOut = await callModel(GEMINI_FALLBACK_JSON_MODEL);
-            res.json(fallbackOut);
-            return;
-          } catch (fbErr) {
-            const fbInfo = extractErrorInfo(fbErr);
-            res.status(fbInfo.status).json({ error: fbInfo.message });
-            return;
+      // Never retry 429 quota or auth errors; only resolve 404 model aliases
+      for (let i = 0; i < GEMINI_JSON_MODELS.length; i++) {
+        try {
+          const out = await callModel(GEMINI_JSON_MODELS[i]);
+          res.json(out);
+          return;
+        } catch (err) {
+          const info = extractErrorInfo(err);
+          if (info.status === 404 && i < GEMINI_JSON_MODELS.length - 1) {
+            continue;
           }
+          res.status(info.status).json({ error: info.message });
+          return;
         }
-        res.status(info.status).json({ error: info.message });
       }
     } catch (err) {
       const info = extractErrorInfo(err);
@@ -239,17 +240,21 @@ async function startServer(): Promise<void> {
 
       const ai = getGeminiClient();
 
-      const callTts = async (model: string) => {
+      const callTts = async (model: string, useSpeechMetadata: boolean) => {
         const response = await ai.models.generateContent({
           model,
           contents: [
             {
               role: 'user',
               parts: [
-                {
-                  text: scriptText,
-                  speechMetadata: { style: styleDesc },
-                },
+                useSpeechMetadata
+                  ? {
+                      text: scriptText,
+                      speechMetadata: { style: styleDesc },
+                    }
+                  : {
+                      text: `Speak in this style: ${styleDesc}\n\n${scriptText}`,
+                    },
               ],
             },
           ],
@@ -276,24 +281,34 @@ async function startServer(): Promise<void> {
         throw new Error(`No audio returned by ${model}.`);
       };
 
-      try {
-        const out = await callTts(GEMINI_PRIMARY_TTS_MODEL);
-        res.json(out);
-        return;
-      } catch (err) {
-        const info = extractErrorInfo(err);
-        if (info.status === 404) {
-          try {
-            const fallbackOut = await callTts(GEMINI_FALLBACK_TTS_MODEL);
-            res.json(fallbackOut);
-            return;
-          } catch (fbErr) {
-            const fbInfo = extractErrorInfo(fbErr);
-            res.status(fbInfo.status).json({ error: fbInfo.message });
-            return;
+      for (let i = 0; i < GEMINI_TTS_MODELS.length; i++) {
+        const candidate = GEMINI_TTS_MODELS[i];
+        try {
+          const out = await callTts(candidate.id, candidate.useSpeechMetadata);
+          res.json(out);
+          return;
+        } catch (err) {
+          const info = extractErrorInfo(err);
+          if (info.status === 400 && candidate.useSpeechMetadata) {
+            try {
+              const plainOut = await callTts(candidate.id, false);
+              res.json(plainOut);
+              return;
+            } catch (plainErr) {
+              const plainInfo = extractErrorInfo(plainErr);
+              if (plainInfo.status === 404 && i < GEMINI_TTS_MODELS.length - 1) {
+                continue;
+              }
+              res.status(plainInfo.status).json({ error: plainInfo.message });
+              return;
+            }
           }
+          if (info.status === 404 && i < GEMINI_TTS_MODELS.length - 1) {
+            continue;
+          }
+          res.status(info.status).json({ error: info.message });
+          return;
         }
-        res.status(info.status).json({ error: info.message });
       }
     } catch (err) {
       const info = extractErrorInfo(err);

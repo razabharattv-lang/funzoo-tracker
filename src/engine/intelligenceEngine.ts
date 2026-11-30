@@ -994,10 +994,43 @@ Source Beats: ${extractedTranscript.sourceBeats
         .join(' | ')}`
     : `STEP-2 LOCAL TIMELINE PLAN: ${extractedTranscript.sceneTranscript}`;
 
+  // Fetch live US YouTube trend signals once BEFORE the Gemini/NVIDIA prompt whenever we already have a topic hint
+  // so Title, Description, Tags, Hashtags, and Upload Time (EST/IST) reflect real trending US Shorts immediately.
+  let activeTrends = preloadedTrends;
+  const preTopicQuery =
+    extractedTranscript.youtubeSearchQuery?.trim() ||
+    extractedTranscript.detectedTopic?.trim() ||
+    extractReadableTopicFromLabel(sourceLabel, customAngle) ||
+    '';
+  if (allowYouTubeLookup && activeTrends.length === 0 && preTopicQuery.length >= 3) {
+    onStatus?.(
+      `Fetching live US YouTube trends for "${preTopicQuery}" (1 API call)...`
+    );
+    const ytPre = await fetchYouTubeTrendsFromApi(preTopicQuery, signal);
+    activeTrends = ytPre.items;
+    onConnectionPatch?.({ youtube: ytPre.connected ? 'Connected' : 'Fallback' });
+  }
+
+  const trendKeywordsForPrompt = activeTrends
+    .flatMap((t) => t.tags ?? [])
+    .map((s) => s.trim().toLowerCase())
+    .filter((s, idx, arr) => s.length >= 3 && arr.indexOf(s) === idx)
+    .slice(0, 12);
+  const liveYoutubeTrendBlock =
+    activeTrends.length > 0
+      ? `LIVE US YOUTUBE TRENDING SIGNALS (${activeTrends.length} top-viewed niche videos via YOUTUBE_API_KEY):
+Top Titles: ${activeTrends
+          .slice(0, 4)
+          .map((t) => `"${t.title.slice(0, 68)}"`)
+          .join(' | ')}
+Trending Niche Tags: ${trendKeywordsForPrompt.join(', ') || 'viral, explained, shorts'}
+Use these real US YouTube trend patterns to maximize CTR on title, description, tags, hashtags, and EST/IST upload window.`
+      : '';
+
   const userPrompt = `CLIP HINT: ${extractedTranscript.detectedTopic || safeTopicHint}
 CLIP SEGMENT: Clip ${clip.clipIndex} of ${clip.totalClips} (edited duration: ${targetDurSec.toFixed(1)}s, ${frameCount} frame timestamps: ${clip.stampedTimestampsSec.map((t) => `${t.toFixed(1)}s`).join(', ')})
 ${extractedTranscriptBlock}
-ORDERED SCENE & CAMERA PLAN: ${pacingSummaryCue}
+${liveYoutubeTrendBlock ? `${liveYoutubeTrendBlock}\n` : ''}ORDERED SCENE & CAMERA PLAN: ${pacingSummaryCue}
 DETECTED VISUAL PACING: ${visualSummaryText}
 TRANSLATION MODE: Translate & adapt into ${languageName}
 CUSTOM EDITING INSTRUCTIONS: ${customAngle.trim() || `Open 0-${hookEndSec}s with a sharp suspense curiosity hook tied strictly to Frame 1, follow the ORDERED SCENE & CAMERA PLAN across all ${frameCount} frames, and land a crisp payoff at ${maxSpeechSec.toFixed(1)}s.`}
@@ -1011,10 +1044,10 @@ RETURN STRICT JSON ONLY:
   "beats": [
 ${exampleBeatsJson}
   ],
-  "title": "Curiosity-gap high-CTR title (<= 75 chars) strictly in ${languageName}",
+  "title": "Curiosity-gap high-CTR trending title (<= 75 chars) strictly in ${languageName}",
   "description": "High-retention creator SEO description summarizing the real visual hook/explanation/twist + CTA strictly in ${languageName}",
-  "tags": "8-12 comma-separated niche tags strictly in ${languageName}",
-  "hashtags": "5-6 niche hashtags starting with # strictly in ${languageName}",
+  "tags": "8-12 comma-separated high-CTR trending niche tags strictly in ${languageName}",
+  "hashtags": "5-6 trending niche hashtags starting with # strictly in ${languageName}",
   "posting_time": "Best Upload Window with both USA EST and India IST peak hours strictly in ${languageName}"
 }`;
 
@@ -1106,7 +1139,7 @@ ${exampleBeatsJson}
       });
     }
 
-    let fallbackTrends = preloadedTrends;
+    let fallbackTrends = activeTrends;
     if (allowYouTubeLookup && !isRunQuotaExhausted() && fallbackTrends.length === 0) {
       const fallbackQuery =
         extractedTranscript.youtubeSearchQuery ||
@@ -1165,7 +1198,7 @@ ${exampleBeatsJson}
     } else if (aiResponse.provider === 'nvidia') {
       onConnectionPatch?.({ nvidia: 'Fallback' });
     }
-    let fallbackTrends = preloadedTrends;
+    let fallbackTrends = activeTrends;
     if (allowYouTubeLookup && fallbackTrends.length === 0) {
       const fallbackQuery =
         extractReadableTopicFromLabel(sourceLabel, customAngle) ||
@@ -1218,7 +1251,6 @@ ${exampleBeatsJson}
     extractReadableTopicFromLabel(sourceLabel, customAngle) ||
     'viral shorts explained';
 
-  let activeTrends = preloadedTrends;
   if (allowYouTubeLookup && activeTrends.length === 0) {
     onStatus?.(
       `Fetching live US YouTube Shorts trends for "${nicheQuery}" (1 API call)...`

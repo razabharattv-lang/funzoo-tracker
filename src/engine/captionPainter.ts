@@ -267,8 +267,18 @@ export function drawCapCutPopCaption(params: {
   canvasWidth: number;
   canvasHeight: number;
   hasBottomMask?: boolean;
+  subjectFocusY?: number;
 }): void {
-  const { ctx, chunks, timeSec, language, canvasWidth, canvasHeight, hasBottomMask } = params;
+  const {
+    ctx,
+    chunks,
+    timeSec,
+    language,
+    canvasWidth,
+    canvasHeight,
+    hasBottomMask,
+    subjectFocusY,
+  } = params;
   // Strictly ONE active caption block per frame (no overlap window between adjacent chunks)
   let active: CaptionChunk | undefined;
   for (let i = 0; i < chunks.length; i++) {
@@ -338,10 +348,14 @@ export function drawCapCutPopCaption(params: {
   const finalScale = popScale * fitScale;
   const scaledBoxH = boxH * finalScale;
 
-  // Dynamic vertical placement: respects subject headroom above and player UI / bottom delogo zones below
+  // Dynamic vertical placement: respects tracked speaker face/headroom above and player UI / bottom delogo zones below
   const bottomSafeRatio = hasBottomMask ? 0.185 : 0.135;
   const bottomSafePx = Math.round(canvasHeight * bottomSafeRatio);
-  const minCenterY = Math.round(canvasHeight * 0.68 + scaledBoxH * 0.5);
+  const speakerClearRatio =
+    typeof subjectFocusY === 'number' && Number.isFinite(subjectFocusY)
+      ? Math.max(0.68, Math.min(0.75, subjectFocusY + 0.24))
+      : 0.68;
+  const minCenterY = Math.round(canvasHeight * speakerClearRatio + scaledBoxH * 0.5);
   const maxCenterY = Math.round(canvasHeight - bottomSafePx - scaledBoxH * 0.5);
   const targetCenterY = Math.round(canvasHeight * (hasBottomMask ? 0.77 : 0.81));
   const clampedCenterY =

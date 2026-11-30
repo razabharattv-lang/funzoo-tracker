@@ -611,6 +611,7 @@ async function renderSinglePassWebCodecsWorker(params: {
         watermarkZones: clip.watermarkZones,
         bumperTrimmedSec: clip.bumperTrimmedSec,
         gradeProfile: clip.gradeProfile,
+        subjectFocus: clip.subjectFocus,
         sampleRate: voice.sampleRate,
         pcmSamples: pcmCopy.buffer,
       },
@@ -851,6 +852,8 @@ async function runSingleMediaRecorderAttempt(params: {
     const sw = Math.max(16, Math.round(vw * (1 - crop.left - crop.right)));
     const sh = Math.max(16, Math.round(vh * (1 - crop.top - crop.bottom)));
 
+    const focusX = Math.max(0.22, Math.min(0.78, clip.subjectFocus?.x ?? 0.5));
+    const focusY = Math.max(0.28, Math.min(0.56, clip.subjectFocus?.y ?? 0.45));
     const srcAspect = sw / Math.max(1, sh);
     const dstAspect = width / Math.max(1, height);
     let drawSx = sx;
@@ -859,11 +862,18 @@ async function runSingleMediaRecorderAttempt(params: {
     let drawSh = sh;
     if (srcAspect > dstAspect) {
       drawSw = Math.round(sh * dstAspect);
-      drawSx = sx + Math.round((sw - drawSw) / 2);
+      const targetCenterX = sx + Math.round(sw * focusX);
+      drawSx = Math.max(
+        sx,
+        Math.min(sx + sw - drawSw, targetCenterX - Math.round(drawSw / 2))
+      );
     } else {
       drawSh = Math.round(sw / dstAspect);
-      // Upper-center headroom anchor (0.44) keeps faces centered well above lower captions
-      drawSy = sy + Math.round((sh - drawSh) * 0.44);
+      const targetCenterY = sy + Math.round(sh * focusY);
+      drawSy = Math.max(
+        sy,
+        Math.min(sy + sh - drawSh, targetCenterY - Math.round(drawSh / 2))
+      );
     }
 
     await seekVideoPrecise(video, clip.trimRange.startSec);
@@ -956,7 +966,9 @@ async function runSingleMediaRecorderAttempt(params: {
           0,
           Math.min(
             vh - zoomSh,
-            drawSy + Math.round((drawSh - zoomSh) * 0.45) + panShiftY
+            drawSy +
+              Math.round((drawSh - zoomSh) * Math.max(0.36, Math.min(0.48, focusY))) +
+              panShiftY
           )
         );
 
@@ -1079,6 +1091,7 @@ async function runSingleMediaRecorderAttempt(params: {
           canvasWidth: width,
           canvasHeight: height,
           hasBottomMask,
+          subjectFocusY: focusY,
         });
         ctx.restore();
         drawnRealVideoFrames++;

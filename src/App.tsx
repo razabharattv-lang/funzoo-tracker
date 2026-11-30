@@ -564,9 +564,13 @@ export function App() {
         (acc, c) => acc + c.contactSheetBytes,
         0
       );
+      const primaryFocus = preparedClips[0]?.subjectFocus;
+      const focusSummary = primaryFocus
+        ? `, focus:${primaryFocus.method}@(${Math.round(primaryFocus.x * 100)}%,${Math.round(primaryFocus.y * 100)}%)`
+        : '';
       pushDiagLog(
         'stage_1_base_video',
-        `Assembled ${activeSource.durationSec.toFixed(1)}s base video (${activeSource.width}×${activeSource.height}, S1:${framesSampled} keyframes, ${diagnostics.step2FramesRendered} framed tiles).`,
+        `Assembled ${activeSource.durationSec.toFixed(1)}s base video (${activeSource.width}×${activeSource.height}, S1:${framesSampled} keyframes, ${diagnostics.step2FramesRendered} framed tiles${focusSummary}).`,
         'ok'
       );
       completedSteps.push('stage_1_base_video');

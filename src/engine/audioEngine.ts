@@ -700,6 +700,11 @@ export async function synthesizeCommandingVoiceover(params: {
       );
       recordRunTtsCall();
 
+      const ttsTimeoutMs = Math.max(
+        45000,
+        Math.min(120000, Math.round(targetDurationSec * 1200))
+      );
+
       if (health.backendAvailable) {
         const resp = await fetchTtsWithTransientRetry(
           '/api/gemini/tts',
@@ -713,7 +718,7 @@ export async function synthesizeCommandingVoiceover(params: {
               voiceName,
             }),
           },
-          45000
+          ttsTimeoutMs
         );
 
         if (resp.ok) {
@@ -741,7 +746,7 @@ export async function synthesizeCommandingVoiceover(params: {
             : `Studio Cinema Audio (Gemini TTS HTTP ${resp.status})`;
         }
       } else if (staticEnv.geminiApiKey) {
-        const callStaticTts = async (modelId: string) =>
+        const callStaticTts = async (modelId: string, useSpeechMetadata: boolean) =>
           fetchTtsWithTransientRetry(
             `https://generativelanguage.googleapis.com/v1beta/models/${modelId}:generateContent?key=${encodeURIComponent(
               staticEnv.geminiApiKey
@@ -755,10 +760,14 @@ export async function synthesizeCommandingVoiceover(params: {
                   {
                     role: 'user',
                     parts: [
-                      {
-                        text: cleanScript,
-                        speechMetadata: { style: styleDesc },
-                      },
+                      useSpeechMetadata
+                        ? {
+                            text: cleanScript,
+                            speechMetadata: { style: styleDesc },
+                          }
+                        : {
+                            text: `Speak in this style: ${styleDesc}\n\n${cleanScript}`,
+                          },
                     ],
                   },
                 ],
@@ -772,14 +781,39 @@ export async function synthesizeCommandingVoiceover(params: {
                 },
               }),
             },
-            45000
+            ttsTimeoutMs
           );
 
-        let usedStaticModel = 'gemini-3.8-flash-tts';
-        let resp = await callStaticTts(usedStaticModel);
-        if (resp.status === 404 && !signal?.aborted) {
-          usedStaticModel = 'gemini-3.8-flash-lite-tts';
-          resp = await callStaticTts(usedStaticModel);
+        const staticTtsModels: { id: string; useSpeechMetadata: boolean }[] = [
+          { id: 'gemini-3.8-flash-tts', useSpeechMetadata: true },
+          { id: 'gemini-3.8-flash-lite-tts', useSpeechMetadata: true },
+          { id: 'gemini-2.5-flash-preview-tts', useSpeechMetadata: false },
+        ];
+        let usedStaticModel = staticTtsModels[0].id;
+        let resp = await callStaticTts(
+          staticTtsModels[0].id,
+          staticTtsModels[0].useSpeechMetadata
+        );
+        if (resp.status === 400 && staticTtsModels[0].useSpeechMetadata && !signal?.aborted) {
+          resp = await callStaticTts(usedStaticModel, false);
+        }
+        for (
+          let i = 1;
+          i < staticTtsModels.length && resp.status === 404 && !signal?.aborted;
+          i++
+        ) {
+          usedStaticModel = staticTtsModels[i].id;
+          resp = await callStaticTts(
+            staticTtsModels[i].id,
+            staticTtsModels[i].useSpeechMetadata
+          );
+          if (
+            resp.status === 400 &&
+            staticTtsModels[i].useSpeechMetadata &&
+            !signal?.aborted
+          ) {
+            resp = await callStaticTts(usedStaticModel, false);
+          }
         }
 
         if (resp.ok) {
