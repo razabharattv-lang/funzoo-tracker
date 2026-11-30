@@ -622,7 +622,7 @@ export function App() {
           transcriptSummaryTag =
             extractedTranscript.sourceMode === 'nvidia'
               ? `NVIDIA (${extractedTranscript.modelUsed})`
-              : 'Local Timeline';
+              : 'Local Timeline (0 Gemini quota)';
         }
 
         // Step 3 (Text): Dedicated Gemini translation + 0-3s hook + 5 SEO cards (0 Gemini calls if Translate is OFF)

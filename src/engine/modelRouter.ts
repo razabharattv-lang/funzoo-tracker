@@ -181,13 +181,26 @@ export async function probeStudioApiHealth(
   return cachedHealth;
 }
 
+let nvidiaBrowserCorsBlocked = false;
+
+export function isNvidiaDirectBrowserBlocked(): boolean {
+  return nvidiaBrowserCorsBlocked;
+}
+
 export async function probeInitialConnectionStatus(
   forceRefresh = true
 ): Promise<ConnectionStatusState> {
   const health = await probeStudioApiHealth(forceRefresh);
+  if (health.nvidiaStaticKeyOnly && !health.backendAvailable) {
+    nvidiaBrowserCorsBlocked = true;
+  }
   return {
     gemini: health.geminiConfigured ? 'Ready' : 'Key-Missing',
-    nvidia: health.nvidiaConfigured ? 'Ready' : 'Key-Missing',
+    nvidia: !health.nvidiaConfigured
+      ? 'Key-Missing'
+      : nvidiaBrowserCorsBlocked || (health.nvidiaStaticKeyOnly && !health.backendAvailable)
+      ? 'CORS-Blocked'
+      : 'Ready',
     youtube: health.youtubeConfigured ? 'Ready' : 'Key-Missing',
     voice: health.geminiConfigured ? 'Ready' : 'Studio-Audio',
     backendAvailable: health.backendAvailable,
@@ -371,7 +384,12 @@ export async function runSingleClipAiRequest(params: {
   if (targetModel === 'auto') {
     if (health.geminiConfigured) {
       targetModel = 'gemini-3.8-flash';
-    } else if (health.nvidiaConfigured) {
+    } else if (
+      health.nvidiaConfigured &&
+      health.backendAvailable &&
+      !health.nvidiaStaticKeyOnly &&
+      !nvidiaBrowserCorsBlocked
+    ) {
       targetModel = imageBase64Jpeg
         ? 'nvidia/nemotron-3.5-super-vl-120b-a12b'
         : 'nvidia/nemotron-3.5-lightning-30b-a3b';
@@ -644,7 +662,8 @@ export async function runSingleClipAiRequest(params: {
     }
   }
 
-  // Static GitHub Pages path when `VITE_NVIDIA_API_KEY` was injected at build time
+  // Static browser path (no Express proxy): NVIDIA NIM blocks browser CORS preflight.
+  // Immediately bypass without hanging or retrying so the pipeline routes cleanly to Gemini / Local.
   if (!staticEnv.nvidiaApiKey) {
     return {
       rawText: '',
@@ -656,88 +675,15 @@ export async function runSingleClipAiRequest(params: {
     };
   }
 
-  runQuotaState.nvidiaCallsMade += 1;
-  runQuotaState.llmCallsMade += 1;
-  const isVisionModel =
-    targetModel === 'nvidia/nemotron-3.5-super-vl-120b-a12b' ||
-    targetModel === 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning' ||
-    targetModel === 'nvidia/cosmos3-nano-reasoner';
-  const userContent: unknown =
-    isVisionModel && imageBase64Jpeg
-      ? [
-          { type: 'text', text: userPrompt },
-          {
-            type: 'image_url',
-            image_url: { url: `data:image/jpeg;base64,${imageBase64Jpeg}` },
-          },
-        ]
-      : userPrompt;
-
-  try {
-    const resp = await fetchWithTransientRetry(
-      'https://integrate.api.nvidia.com/v1/chat/completions',
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${staticEnv.nvidiaApiKey}`,
-        },
-        signal,
-        body: JSON.stringify({
-          model: targetModel,
-          messages: [
-            { role: 'system', content: systemPrompt },
-            { role: 'user', content: userContent },
-          ],
-          temperature: 0.35,
-          max_tokens: 3200,
-          response_format: { type: 'json_object' },
-        }),
-      },
-      28000
-    );
-
-    if (!resp.ok) {
-      const errText = await resp.text().catch(() => '');
-      const quota = isQuotaOrRateLimitStatus(resp.status, errText);
-      if (quota) {
-        markRunQuotaExhausted('NVIDIA NIM 429 quota limit', 'nvidia');
-      }
-      return {
-        rawText: '',
-        modelUsed: targetModel,
-        provider: 'nvidia',
-        quotaExhausted: quota,
-        callsMade: runQuotaState.nvidiaCallsMade,
-        errorReason: quota
-          ? 'NVIDIA NIM 429 quota limit (stopped further NVIDIA calls)'
-          : `NVIDIA NIM HTTP ${resp.status}`,
-      };
-    }
-
-    const data = (await resp.json()) as {
-      choices?: { message?: { content?: string } }[];
-    };
-    return {
-      rawText: data.choices?.[0]?.message?.content ?? '',
-      modelUsed: targetModel,
-      provider: 'nvidia',
-      callsMade: runQuotaState.llmCallsMade,
-    };
-  } catch (err) {
-    if (signal?.aborted && (err as Error).name === 'AbortError') throw err;
-    const timedOut = (err as Error).name === 'AbortError';
-    return {
-      rawText: '',
-      modelUsed: targetModel,
-      provider: 'nvidia',
-      corsBlocked: !timedOut,
-      callsMade: runQuotaState.llmCallsMade,
-      errorReason: timedOut
-        ? 'NVIDIA NIM request timed out (25s)'
-        : 'NVIDIA NIM CORS blocked in static browser',
-    };
-  }
+  nvidiaBrowserCorsBlocked = true;
+  return {
+    rawText: '',
+    modelUsed: targetModel,
+    provider: 'nvidia',
+    corsBlocked: true,
+    callsMade: 0,
+    errorReason: 'NVIDIA NIM direct browser call bypassed (CORS-Blocked — routing via Gemini / Local)',
+  };
 }
 
 /**

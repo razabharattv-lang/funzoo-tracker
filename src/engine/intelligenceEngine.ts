@@ -1,6 +1,7 @@
 import {
   extractJsonObject,
   fetchYouTubeTrendsFromApi,
+  isNvidiaDirectBrowserBlocked,
   isRunQuotaExhausted,
   probeStudioApiHealth,
   runSingleClipAiRequest,
@@ -158,8 +159,15 @@ export async function extractSourceTranscriptStep2(params: {
   const maxSpeechSec = Math.max(2, targetDurSec - 0.3);
   const frameCount = Math.max(6, clip.stampedTimestampsSec.length);
   const health = await probeStudioApiHealth();
+  const nvidiaCorsBlocked =
+    !health.backendAvailable ||
+    health.nvidiaStaticKeyOnly ||
+    isNvidiaDirectBrowserBlocked();
+  if (health.nvidiaConfigured && nvidiaCorsBlocked && aiEngine !== 'gemini-3.8-flash') {
+    onConnectionPatch?.({ nvidia: 'CORS-Blocked' });
+  }
   const allowNvidia =
-    health.nvidiaConfigured && aiEngine !== 'gemini-3.8-flash';
+    health.nvidiaConfigured && !nvidiaCorsBlocked && aiEngine !== 'gemini-3.8-flash';
 
   const tCacheKey = buildTranscriptCacheKey({
     clip,
@@ -1011,9 +1019,20 @@ ${exampleBeatsJson}
 }`;
 
   // Step 3 Dedicated Gemini Role: translate the extracted transcript into the target language + 0-3s hook + 5 SEO cards.
-  // When Step 2 already extracted a grounded visual transcript via NVIDIA, route Step 3 strictly to Gemini (text-only) to save quota.
+  // Immediately bypass NVIDIA when CORS-blocked in static browser or when Step 2 already used NVIDIA, routing cleanly to Gemini.
+  const step3Health = await probeStudioApiHealth();
+  const nvidiaBlockedForStep3 =
+    !step3Health.backendAvailable ||
+    step3Health.nvidiaStaticKeyOnly ||
+    isNvidiaDirectBrowserBlocked();
+  const wantsNvidia = aiEngine !== 'auto' && aiEngine !== 'gemini-3.8-flash';
+  if (wantsNvidia && nvidiaBlockedForStep3 && step3Health.nvidiaConfigured) {
+    onConnectionPatch?.({ nvidia: 'CORS-Blocked' });
+  }
   const translationPreference: AiEnginePreference =
-    extractedTranscript.sourceMode === 'nvidia' || aiEngine === 'auto'
+    extractedTranscript.sourceMode === 'nvidia' ||
+    aiEngine === 'auto' ||
+    (wantsNvidia && nvidiaBlockedForStep3)
       ? 'gemini-3.8-flash'
       : aiEngine;
   const attachContactSheet = !extractedTranscript.hasVisualGrounding;
@@ -1024,7 +1043,7 @@ ${exampleBeatsJson}
       : `Translating Step-2 transcript via Gemini (text-only quota saver · ${languageName})...`
   );
 
-  const aiResponse = await runSingleClipAiRequest({
+  let aiResponse = await runSingleClipAiRequest({
     preference: translationPreference,
     systemPrompt,
     userPrompt,
@@ -1033,6 +1052,32 @@ ${exampleBeatsJson}
       : undefined,
     signal,
   });
+
+  // If an explicit NVIDIA proxy call failed/blocked at runtime, seamlessly reroute to Gemini without stalling
+  if (
+    aiResponse?.provider === 'nvidia' &&
+    !aiResponse.rawText.trim() &&
+    step3Health.geminiConfigured &&
+    !isRunQuotaExhausted() &&
+    !signal?.aborted
+  ) {
+    onConnectionPatch?.({
+      nvidia: aiResponse.corsBlocked
+        ? 'CORS-Blocked'
+        : aiResponse.quotaExhausted
+        ? 'Quota-Limit'
+        : 'Fallback',
+    });
+    aiResponse = await runSingleClipAiRequest({
+      preference: 'gemini-3.8-flash',
+      systemPrompt,
+      userPrompt,
+      imageBase64Jpeg: attachContactSheet
+        ? clip.stampedContactSheetJpeg || undefined
+        : undefined,
+      signal,
+    });
+  }
 
   if (aiResponse?.fallbackFromGemini) {
     onConnectionPatch?.({ gemini: aiResponse.fallbackFromGemini });
