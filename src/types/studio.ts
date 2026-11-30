@@ -232,8 +232,7 @@ export type GeminiConnectionStatus =
 export type NvidiaConnectionStatus =
   | 'Ready'
   | 'Connected'
-  | 'Static-Skip'
-  | 'CORS-Blocked'
+  | 'Standby'
   | 'Key-Missing'
   | 'Quota-Limit'
   | 'Fallback';

@@ -64,3 +64,18 @@ export function getBuildRuntimeEnv(): BuildRuntimeEnv {
     ),
   };
 }
+
+/**
+ * Returns true on static-only hosts (e.g. GitHub Pages) where no Express `/api/*` backend exists,
+ * preventing futile `/api/health` 404 probes or direct browser NVIDIA CORS requests.
+ */
+export function isStaticBrowserDeployment(): boolean {
+  if (typeof window === 'undefined') return false;
+  const host = (window.location?.hostname ?? '').toLowerCase();
+  return (
+    host.endsWith('.github.io') ||
+    host === 'github.io' ||
+    host.endsWith('.pages.dev') ||
+    host.endsWith('.netlify.app')
+  );
+}

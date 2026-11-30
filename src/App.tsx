@@ -7,6 +7,7 @@ import { CloudProgressBar } from './components/CloudProgressBar';
 import { OutputDeckCard } from './components/OutputDeckCard';
 import { RecentRendersView } from './components/RecentRendersView';
 import { probeVideoBlobToSource } from './lib/videoProbe';
+import { getBuildRuntimeEnv } from './lib/env';
 import {
   buildYouTubeContextNotice,
   extractVideoUrl,
@@ -100,13 +101,16 @@ const INITIAL_CONTROLS: StudioControlsState = {
   customAngle: '',
 };
 
-const INITIAL_CONNECTION_STATUS: ConnectionStatusState = {
-  gemini: 'Key-Missing',
-  nvidia: 'Key-Missing',
-  youtube: 'Key-Missing',
-  voice: 'Studio-Audio',
-  backendAvailable: false,
-};
+function createInitialConnectionStatus(): ConnectionStatusState {
+  const staticEnv = getBuildRuntimeEnv();
+  return {
+    gemini: staticEnv.geminiApiKey ? 'Ready' : 'Key-Missing',
+    nvidia: staticEnv.nvidiaApiKey ? 'Standby' : 'Key-Missing',
+    youtube: staticEnv.youtubeApiKey ? 'Ready' : 'Key-Missing',
+    voice: staticEnv.geminiApiKey ? 'Ready' : 'Studio-Audio',
+    backendAvailable: false,
+  };
+}
 
 export function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('studio');
@@ -116,7 +120,7 @@ export function App() {
   const [isFetchingLink, setIsFetchingLink] = useState(false);
 
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatusState>(
-    INITIAL_CONNECTION_STATUS
+    createInitialConnectionStatus
   );
   const [progress, setProgress] = useState<PipelineProgress>(INITIAL_PROGRESS);
   const [renderedClips, setRenderedClips] = useState<RenderedClipOutput[]>([]);
@@ -468,12 +472,32 @@ export function App() {
     }
 
     try {
-      // Reset live connection badges to probed Ready/Key-Missing before execution begins
+      // Sync steady connection snapshot without dropping already-verified badges mid-session
       try {
         const snapshot = await probeInitialConnectionStatus(false);
-        if (isActiveRun()) setConnectionStatus(snapshot);
+        if (isActiveRun()) {
+          setConnectionStatus((prev) => ({
+            ...snapshot,
+            gemini:
+              prev.gemini === 'Connected' && snapshot.gemini === 'Ready'
+                ? 'Connected'
+                : snapshot.gemini,
+            nvidia:
+              prev.nvidia === 'Connected' && snapshot.nvidia === 'Ready'
+                ? 'Connected'
+                : snapshot.nvidia,
+            youtube:
+              prev.youtube === 'Connected' && snapshot.youtube === 'Ready'
+                ? 'Connected'
+                : snapshot.youtube,
+            voice:
+              prev.voice === 'Gemini-TTS' && snapshot.voice === 'Ready'
+                ? 'Gemini-TTS'
+                : snapshot.voice,
+          }));
+        }
       } catch {
-        // Keep current status if health check unavailable
+        // Keep current steady status if health check unavailable
       }
 
       // STAGE 1: Clean Base Video Assembly (start dead-air trim, dynamic outro/logo detection, 9:16 subject framing, full duration)

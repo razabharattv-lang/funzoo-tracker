@@ -42,7 +42,7 @@ function pillStyle(value: string): string {
   if (value === 'Connected' || value === 'Gemini-TTS') {
     return 'border-[#00C853] bg-[#E8F9EE] text-[#065F46]';
   }
-  if (value === 'CORS-Blocked' || value === 'Quota-Limit') {
+  if (value === 'Quota-Limit') {
     return 'border-[#FF1744] bg-[#FFF1F3] text-[#B71C1C]';
   }
   if (value === 'Studio-Audio' || value === 'Ready') {

@@ -159,15 +159,15 @@ export async function extractSourceTranscriptStep2(params: {
   const maxSpeechSec = Math.max(2, targetDurSec - 0.3);
   const frameCount = Math.max(6, clip.stampedTimestampsSec.length);
   const health = await probeStudioApiHealth();
-  const nvidiaCorsBlocked =
+  const nvidiaProxyUnavailable =
     !health.backendAvailable ||
     health.nvidiaStaticKeyOnly ||
     isNvidiaDirectBrowserBlocked();
-  if (health.nvidiaConfigured && nvidiaCorsBlocked && aiEngine !== 'gemini-3.8-flash') {
-    onConnectionPatch?.({ nvidia: 'CORS-Blocked' });
+  if (health.nvidiaConfigured && nvidiaProxyUnavailable) {
+    onConnectionPatch?.({ nvidia: 'Standby' });
   }
   const allowNvidia =
-    health.nvidiaConfigured && !nvidiaCorsBlocked && aiEngine !== 'gemini-3.8-flash';
+    health.nvidiaConfigured && !nvidiaProxyUnavailable && aiEngine !== 'gemini-3.8-flash';
 
   const tCacheKey = buildTranscriptCacheKey({
     clip,
@@ -261,7 +261,7 @@ RETURN STRICT JSON ONLY:
     } else if (nvRes) {
       onConnectionPatch?.({
         nvidia: nvRes.corsBlocked
-          ? 'CORS-Blocked'
+          ? 'Standby'
           : nvRes.keyMissing
           ? 'Key-Missing'
           : nvRes.quotaExhausted
@@ -1052,20 +1052,20 @@ ${exampleBeatsJson}
 }`;
 
   // Step 3 Dedicated Gemini Role: translate the extracted transcript into the target language + 0-3s hook + 5 SEO cards.
-  // Immediately bypass NVIDIA when CORS-blocked in static browser or when Step 2 already used NVIDIA, routing cleanly to Gemini.
+  // Never attempt direct browser NVIDIA calls in static deployments; route cleanly to Gemini / local engine.
   const step3Health = await probeStudioApiHealth();
-  const nvidiaBlockedForStep3 =
+  const nvidiaProxyUnavailable =
     !step3Health.backendAvailable ||
     step3Health.nvidiaStaticKeyOnly ||
     isNvidiaDirectBrowserBlocked();
   const wantsNvidia = aiEngine !== 'auto' && aiEngine !== 'gemini-3.8-flash';
-  if (wantsNvidia && nvidiaBlockedForStep3 && step3Health.nvidiaConfigured) {
-    onConnectionPatch?.({ nvidia: 'CORS-Blocked' });
+  if (nvidiaProxyUnavailable && step3Health.nvidiaConfigured) {
+    onConnectionPatch?.({ nvidia: 'Standby' });
   }
   const translationPreference: AiEnginePreference =
     extractedTranscript.sourceMode === 'nvidia' ||
     aiEngine === 'auto' ||
-    (wantsNvidia && nvidiaBlockedForStep3)
+    (wantsNvidia && nvidiaProxyUnavailable)
       ? 'gemini-3.8-flash'
       : aiEngine;
   const attachContactSheet = !extractedTranscript.hasVisualGrounding;
@@ -1086,7 +1086,7 @@ ${exampleBeatsJson}
     signal,
   });
 
-  // If an explicit NVIDIA proxy call failed/blocked at runtime, seamlessly reroute to Gemini without stalling
+  // If an explicit NVIDIA proxy call failed at runtime, seamlessly reroute to Gemini without stalling
   if (
     aiResponse?.provider === 'nvidia' &&
     !aiResponse.rawText.trim() &&
@@ -1095,8 +1095,8 @@ ${exampleBeatsJson}
     !signal?.aborted
   ) {
     onConnectionPatch?.({
-      nvidia: aiResponse.corsBlocked
-        ? 'CORS-Blocked'
+      nvidia: nvidiaProxyUnavailable
+        ? 'Standby'
         : aiResponse.quotaExhausted
         ? 'Quota-Limit'
         : 'Fallback',
@@ -1118,7 +1118,14 @@ ${exampleBeatsJson}
 
   if (!aiResponse || !aiResponse.rawText.trim()) {
     if (!aiResponse) {
-      onConnectionPatch?.({ gemini: 'Key-Missing', nvidia: 'Key-Missing' });
+      onConnectionPatch?.({
+        gemini: step3Health.geminiConfigured ? 'Fallback' : 'Key-Missing',
+        nvidia: step3Health.nvidiaConfigured
+          ? nvidiaProxyUnavailable
+            ? 'Standby'
+            : 'Fallback'
+          : 'Key-Missing',
+      });
     } else if (aiResponse.provider === 'gemini') {
       onConnectionPatch?.({
         gemini: aiResponse.keyMissing
@@ -1129,8 +1136,10 @@ ${exampleBeatsJson}
       });
     } else if (aiResponse.provider === 'nvidia') {
       onConnectionPatch?.({
-        nvidia: aiResponse.corsBlocked
-          ? 'CORS-Blocked'
+        nvidia: nvidiaProxyUnavailable
+          ? step3Health.nvidiaConfigured
+            ? 'Standby'
+            : 'Key-Missing'
           : aiResponse.keyMissing
           ? 'Key-Missing'
           : aiResponse.quotaExhausted

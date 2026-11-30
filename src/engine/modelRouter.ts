@@ -1,4 +1,4 @@
-import { getBuildRuntimeEnv } from '../lib/env';
+import { getBuildRuntimeEnv, isStaticBrowserDeployment } from '../lib/env';
 import type {
   AiEnginePreference,
   ConnectionStatusState,
@@ -133,74 +133,97 @@ export interface ServerHealthSnapshot {
 }
 
 let cachedHealth: ServerHealthSnapshot | null = null;
+let inFlightHealthProbe: Promise<ServerHealthSnapshot> | null = null;
 
 export async function probeStudioApiHealth(
   forceRefresh = false
 ): Promise<ServerHealthSnapshot> {
   if (cachedHealth && !forceRefresh) return cachedHealth;
-  const staticEnv = getBuildRuntimeEnv();
+  if (inFlightHealthProbe && !forceRefresh) return inFlightHealthProbe;
 
-  try {
-    const controller = new AbortController();
-    const timer = globalThis.setTimeout(() => controller.abort(), 3500);
-    const resp = await fetch('/api/health', {
-      method: 'GET',
-      signal: controller.signal,
-    }).finally(() => globalThis.clearTimeout(timer));
-    const contentType = resp.headers.get('content-type') ?? '';
-    if (resp.ok && contentType.includes('application/json')) {
-      const data = (await resp.json()) as {
-        geminiConfigured?: boolean;
-        nvidiaConfigured?: boolean;
-        youtubeConfigured?: boolean;
-      };
-      cachedHealth = {
-        backendAvailable: true,
-        geminiConfigured:
-          Boolean(data.geminiConfigured) || Boolean(staticEnv.geminiApiKey),
-        nvidiaConfigured:
-          Boolean(data.nvidiaConfigured) || Boolean(staticEnv.nvidiaApiKey),
-        youtubeConfigured:
-          Boolean(data.youtubeConfigured) || Boolean(staticEnv.youtubeApiKey),
-        nvidiaStaticKeyOnly:
-          !Boolean(data.nvidiaConfigured) && Boolean(staticEnv.nvidiaApiKey),
-      };
-      return cachedHealth;
-    }
-  } catch {
-    // Static GitHub Pages deployment (no Express backend)
+  const staticEnv = getBuildRuntimeEnv();
+  if (isStaticBrowserDeployment()) {
+    cachedHealth = {
+      backendAvailable: false,
+      geminiConfigured: Boolean(staticEnv.geminiApiKey),
+      nvidiaConfigured: Boolean(staticEnv.nvidiaApiKey),
+      youtubeConfigured: Boolean(staticEnv.youtubeApiKey),
+      nvidiaStaticKeyOnly: Boolean(staticEnv.nvidiaApiKey),
+    };
+    return cachedHealth;
   }
 
-  cachedHealth = {
-    backendAvailable: false,
-    geminiConfigured: Boolean(staticEnv.geminiApiKey),
-    nvidiaConfigured: Boolean(staticEnv.nvidiaApiKey),
-    youtubeConfigured: Boolean(staticEnv.youtubeApiKey),
-    nvidiaStaticKeyOnly: Boolean(staticEnv.nvidiaApiKey),
+  const runProbe = async (): Promise<ServerHealthSnapshot> => {
+    try {
+      const controller = new AbortController();
+      const timer = globalThis.setTimeout(() => controller.abort(), 4500);
+      const resp = await fetch('/api/health', {
+        method: 'GET',
+        signal: controller.signal,
+      }).finally(() => globalThis.clearTimeout(timer));
+      const contentType = resp.headers.get('content-type') ?? '';
+      if (resp.ok && contentType.includes('application/json')) {
+        const data = (await resp.json()) as {
+          geminiConfigured?: boolean;
+          nvidiaConfigured?: boolean;
+          youtubeConfigured?: boolean;
+        };
+        cachedHealth = {
+          backendAvailable: true,
+          geminiConfigured:
+            Boolean(data.geminiConfigured) || Boolean(staticEnv.geminiApiKey),
+          nvidiaConfigured:
+            Boolean(data.nvidiaConfigured) || Boolean(staticEnv.nvidiaApiKey),
+          youtubeConfigured:
+            Boolean(data.youtubeConfigured) || Boolean(staticEnv.youtubeApiKey),
+          nvidiaStaticKeyOnly:
+            !Boolean(data.nvidiaConfigured) && Boolean(staticEnv.nvidiaApiKey),
+        };
+        return cachedHealth;
+      }
+    } catch {
+      // If backend was already verified earlier in this session, keep the steady snapshot
+      // instead of dropping mid-run on a transient browser blip.
+      if (cachedHealth?.backendAvailable) {
+        return cachedHealth;
+      }
+    }
+
+    cachedHealth = {
+      backendAvailable: false,
+      geminiConfigured: Boolean(staticEnv.geminiApiKey),
+      nvidiaConfigured: Boolean(staticEnv.nvidiaApiKey),
+      youtubeConfigured: Boolean(staticEnv.youtubeApiKey),
+      nvidiaStaticKeyOnly: Boolean(staticEnv.nvidiaApiKey),
+    };
+    return cachedHealth;
   };
-  return cachedHealth;
+
+  inFlightHealthProbe = runProbe().finally(() => {
+    inFlightHealthProbe = null;
+  });
+  return inFlightHealthProbe;
 }
 
-let nvidiaBrowserCorsBlocked = false;
-
 export function isNvidiaDirectBrowserBlocked(): boolean {
-  return nvidiaBrowserCorsBlocked;
+  if (isStaticBrowserDeployment()) return true;
+  if (!cachedHealth) return false;
+  return !cachedHealth.backendAvailable || cachedHealth.nvidiaStaticKeyOnly;
 }
 
 export async function probeInitialConnectionStatus(
-  forceRefresh = true
+  forceRefresh = false
 ): Promise<ConnectionStatusState> {
   const health = await probeStudioApiHealth(forceRefresh);
-  if (health.nvidiaStaticKeyOnly && !health.backendAvailable) {
-    nvidiaBrowserCorsBlocked = true;
-  }
+  const nvidiaProxyReady =
+    health.backendAvailable && health.nvidiaConfigured && !health.nvidiaStaticKeyOnly;
   return {
     gemini: health.geminiConfigured ? 'Ready' : 'Key-Missing',
-    nvidia: !health.nvidiaConfigured
-      ? 'Key-Missing'
-      : nvidiaBrowserCorsBlocked || (health.nvidiaStaticKeyOnly && !health.backendAvailable)
-      ? 'CORS-Blocked'
-      : 'Ready',
+    nvidia: nvidiaProxyReady
+      ? 'Ready'
+      : health.nvidiaConfigured
+      ? 'Standby'
+      : 'Key-Missing',
     youtube: health.youtubeConfigured ? 'Ready' : 'Key-Missing',
     voice: health.geminiConfigured ? 'Ready' : 'Studio-Audio',
     backendAvailable: health.backendAvailable,
@@ -381,20 +404,30 @@ export async function runSingleClipAiRequest(params: {
   const staticEnv = getBuildRuntimeEnv();
 
   let targetModel: AiEnginePreference = preference;
+  const nvidiaProxyAvailable =
+    health.backendAvailable && health.nvidiaConfigured && !health.nvidiaStaticKeyOnly;
   if (targetModel === 'auto') {
     if (health.geminiConfigured) {
       targetModel = 'gemini-3.8-flash';
-    } else if (
-      health.nvidiaConfigured &&
-      health.backendAvailable &&
-      !health.nvidiaStaticKeyOnly &&
-      !nvidiaBrowserCorsBlocked
-    ) {
+    } else if (nvidiaProxyAvailable) {
       targetModel = imageBase64Jpeg
         ? 'nvidia/nemotron-3.5-super-vl-120b-a12b'
         : 'nvidia/nemotron-3.5-lightning-30b-a3b';
     } else {
       return null;
+    }
+  } else if (targetModel !== 'gemini-3.8-flash' && !nvidiaProxyAvailable) {
+    // Never attempt direct browser NVIDIA calls in static deployments; route cleanly to Gemini when configured
+    if (health.geminiConfigured) {
+      targetModel = 'gemini-3.8-flash';
+    } else {
+      return {
+        rawText: '',
+        modelUsed: targetModel,
+        provider: 'nvidia',
+        callsMade: 0,
+        errorReason: 'NVIDIA NIM requires server proxy — continuing with local engine',
+      };
     }
   }
 
@@ -670,27 +703,16 @@ export async function runSingleClipAiRequest(params: {
     }
   }
 
-  // Static browser path (no Express proxy): NVIDIA NIM blocks browser CORS preflight.
-  // Immediately bypass without hanging or retrying so the pipeline routes cleanly to Gemini / Local.
-  if (!staticEnv.nvidiaApiKey) {
-    return {
-      rawText: '',
-      modelUsed: targetModel,
-      provider: 'nvidia',
-      keyMissing: true,
-      callsMade: 0,
-      errorReason: 'NVIDIA API key missing',
-    };
-  }
-
-  nvidiaBrowserCorsBlocked = true;
+  // Static browser path (no Express proxy): never call NVIDIA endpoints directly from the browser.
   return {
     rawText: '',
     modelUsed: targetModel,
     provider: 'nvidia',
-    corsBlocked: true,
+    keyMissing: !staticEnv.nvidiaApiKey,
     callsMade: 0,
-    errorReason: 'NVIDIA NIM direct browser call bypassed (CORS-Blocked — routing via Gemini / Local)',
+    errorReason: staticEnv.nvidiaApiKey
+      ? 'NVIDIA NIM standby on static browser — routing via Gemini / Local'
+      : 'NVIDIA API key missing',
   };
 }
 
